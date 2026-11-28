@@ -248,26 +248,14 @@ export class RuntimeComponents {
     }
     return images.flatMap((image): ListedImage[] => {
       const family = familyOfImagePlatform(image.platformIdentifier);
-      return family === undefined || image.version === undefined
-        ? []
-        : [
-            {
-              foreignDevices: foreign.get(image.runtimeIdentifier)?.used ?? 0,
-              image: { ...image, family, version: image.version },
-              unusedDevices: images.some(
-                (other) =>
-                  other !== image &&
-                  familyOfImagePlatform(other.platformIdentifier) !== undefined &&
-                  other.runtimeIdentifier === image.runtimeIdentifier,
-              )
-                ? 0
-                : (foreign.get(image.runtimeIdentifier)?.unused ?? 0),
-              receipt: imageReceipt(image),
-              version: componentName(family, image.version),
-              ...(image.build === undefined ? {} : { variant: image.build }),
-              ...(image.sizeBytes === undefined ? {} : { sizeBytes: image.sizeBytes }),
-            },
-          ];
+      if (family === undefined || image.version === undefined) return [];
+      const shared = images.some(
+        (other) =>
+          other !== image &&
+          familyOfImagePlatform(other.platformIdentifier) !== undefined &&
+          other.runtimeIdentifier === image.runtimeIdentifier,
+      );
+      return [listedImage({ ...image, family, version: image.version }, foreign, shared)];
     });
   }
 
@@ -430,4 +418,23 @@ export class RuntimeComponents {
     ].filter((sentence) => sentence !== undefined);
     return sentences.length === 0 ? {} : { residue: sentences.join(". ") };
   }
+}
+
+// why: two images of one runtime share its default-set devices, so neither counts them as its own
+// unused devices.
+function listedImage(
+  image: RuntimeImage & { readonly family: RuntimeFamily; readonly version: string },
+  foreign: ReadonlyMap<string, DefaultSetDevices>,
+  shared: boolean,
+): ListedImage {
+  const devices = foreign.get(image.runtimeIdentifier);
+  return {
+    foreignDevices: devices?.used ?? 0,
+    image,
+    unusedDevices: shared ? 0 : (devices?.unused ?? 0),
+    receipt: imageReceipt(image),
+    version: componentName(image.family, image.version),
+    ...(image.build === undefined ? {} : { variant: image.build }),
+    ...(image.sizeBytes === undefined ? {} : { sizeBytes: image.sizeBytes }),
+  };
 }

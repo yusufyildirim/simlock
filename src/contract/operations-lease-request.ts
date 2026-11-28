@@ -61,6 +61,7 @@ const leaseRequestBaseSchema = z
     timeoutMs: z.number().finite().positive().optional(),
     /** why: Capped by the dispatcher's handler, not here: the cap is daemon config this module cannot see. */
     ttlMs: z.number().finite().positive().optional(),
+    // why: Unbounded because only the gateway's own uplink may set it (refused from anyone else in the worker's dispatcher), and the gateway fills it with a principal it already holds.
     owner: z.string().optional(),
     idempotencyKey: z.string().min(1).max(200).optional(),
     // why: A plain string, bounded by `refuseBadRunId` as the one object-level check, like `osVersion`: a refined field would be checked by the MCP SDK before the handler.

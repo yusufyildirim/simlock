@@ -18,6 +18,7 @@ import type { QuarantinePurgeFailure } from "./quarantine-coordinator.js";
 import type { ReleasedLease } from "./registry.js";
 import type { SerializedDecision } from "./serialized-decision.js";
 import { stableError } from "./stable-error.js";
+import { errorMessage } from "../shared/index.js";
 
 export interface SavedSource {
   readonly sourceId: string;
@@ -242,7 +243,7 @@ export class ReclaimCoordinator {
       .catch((error: unknown) => {
         this.options.logger?.error("deferred reclaim failed", {
           deviceId: device.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage(error),
           leaseId,
         });
       })
@@ -401,7 +402,7 @@ export class ReclaimCoordinator {
     let absentReason: AbsentReason | undefined;
     try {
       const driver = this.options.drivers.get(device.spec.platform);
-      const reads = await readPhysicalPresenceDetail(driver, [device.driverDeviceId]);
+      const reads = await readPhysicalPresenceDetail(driver, [device]);
       const read = reads.get(device.driverDeviceId);
       if (read?.present !== true) absentReason = read?.reason ?? "not-present";
     } catch (readError: unknown) {

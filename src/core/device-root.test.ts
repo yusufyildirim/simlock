@@ -1,6 +1,6 @@
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -14,9 +14,10 @@ import type { Platform } from "./domain.js";
 import { ensureOwnedRoot, OWNED_ROOT_MARKER_FILE, OwnedRootError } from "./index.js";
 
 const instanceId = "instance-a";
-const parent = "/home/agent/.simlock/devices";
-const root = `${parent}/ios`;
-const markerPath = `${root}/${OWNED_ROOT_MARKER_FILE}`;
+// why: ensureOwnedRoot returns `resolve(path)`, which puts a drive letter on a Windows host.
+const parent = resolve("/home/agent/.simlock/devices");
+const root = join(parent, "ios");
+const markerPath = join(root, OWNED_ROOT_MARKER_FILE);
 const uid = 501;
 const idGenerator = new CryptoIdGenerator();
 
@@ -41,7 +42,6 @@ async function ensure(filesystem: Filesystem, overrides: Overrides = {}): Promis
   });
 }
 
-/** The reason the root was refused, failing the test when it was accepted instead. */
 async function refusal(filesystem: Filesystem, overrides: Overrides = {}): Promise<string> {
   try {
     await ensure(filesystem, overrides);
@@ -63,7 +63,6 @@ function marker(overrides: Record<string, unknown> = {}): string {
   });
 }
 
-/** An existing root nobody validated: created behind Simlock's back, like a user's `mkdir -p`. */
 async function seedRoot(filesystem: MemoryFilesystem, markerContents?: string): Promise<void> {
   await filesystem.mkdirp(root);
   if (markerContents !== undefined) {
@@ -87,8 +86,6 @@ describe("ensureOwnedRoot", () => {
       instanceId,
       platform: "ios",
     });
-    // The root is assembled beside itself and published with one rename, so the only
-    // thing that may be left in the parent afterwards is the root.
     await expect(filesystem.readdir(parent)).resolves.toEqual(["ios"]);
   });
 
@@ -111,11 +108,11 @@ describe("ensureOwnedRoot", () => {
       uid,
     });
 
-    expect(staged).toEqual([`${parent}/.ios.4242.id-1.staging`]);
+    expect(staged).toEqual([join(parent, ".ios.4242.id-1.staging")]);
   });
 
   it("publishes a root and its marker in the same instant", async () => {
-    // A root that becomes visible before its marker does is refused for ever after by
+    // why: A root that becomes visible before its marker does is refused for ever after by
     // every later start, and a crash between the two steps makes that permanent.
     const filesystem = new ObservingFilesystem(root, uid);
 
@@ -149,14 +146,12 @@ describe("ensureOwnedRoot", () => {
   it("returns the resolved path for a root written with relative segments", async () => {
     const filesystem = createFilesystem();
 
-    await expect(
-      ensure(filesystem, { path: "/home/agent/.simlock/devices/android/../ios" }),
-    ).resolves.toBe(root);
+    await expect(ensure(filesystem, { path: `${parent}/android/../ios` })).resolves.toBe(root);
   });
 
   it("reuses a root it already owns without rewriting its marker", async () => {
     const filesystem = createFilesystem();
-    // Bytes Simlock would never write itself: a marker in its own form could be rewritten
+    // why: Bytes Simlock would never write itself: a marker in its own form could be rewritten
     // byte for byte, since serialisation is deterministic, and this would notice nothing.
     const original = `${JSON.stringify({ platform: "ios", instanceId, owner: "simlock", schemaVersion: 1, writtenBy: "0.1.0" })}\n`;
     await seedRoot(filesystem, original);
@@ -192,6 +187,19 @@ describe("ensureOwnedRoot", () => {
       await expect(filesystem.readdir(parent)).resolves.toEqual(["ios"]);
     },
   );
+
+  it("refuses as unreadable a root whose rename failed with another code, ENOSPC, even when another process published it first", async () => {
+    const filesystem = new RefusingRenameFilesystem(
+      uid,
+      async (target) => {
+        await target.mkdirp(root);
+        await target.writeFileAtomic(markerPath, marker());
+      },
+      "ENOSPC",
+    );
+
+    await expect(refusal(filesystem)).resolves.toBe("unreadable");
+  });
 
   it("still refuses a root whose rename was refused with EPERM when nothing else published it", async () => {
     const filesystem = new RefusingRenameFilesystem(uid, async () => undefined);
@@ -234,7 +242,7 @@ describe("ensureOwnedRoot", () => {
   });
 
   it("refuses a root whose parent cannot be created rather than failing the daemon", async () => {
-    // A `deviceRoot` of `<home>/notes.txt/ios` is a typo, not a reason to stop every
+    // why: A `deviceRoot` of `<home>/notes.txt/ios` is a typo, not a reason to stop every
     // driver: CP2 skips one platform on an OwnedRootError and dies on anything else.
     const filesystem = createFilesystem();
     filesystem.defineFailure(parent, "ENOTDIR");
@@ -252,14 +260,14 @@ describe("ensureOwnedRoot", () => {
   it("refuses an unmarked root that already holds something", async () => {
     const filesystem = createFilesystem();
     await seedRoot(filesystem);
-    await filesystem.writeFileAtomic(`${root}/someone-elses-work.txt`, "");
+    await filesystem.writeFileAtomic(join(root, "someone-elses-work.txt"), "");
 
     await expect(refusal(filesystem)).resolves.toBe("non-empty-unowned-root");
   });
 
   it("refuses a path occupied by something that is not a directory", async () => {
     const filesystem = createFilesystem();
-    await filesystem.mkdirp("/home/agent/.simlock/devices");
+    await filesystem.mkdirp(parent);
     await filesystem.writeFileAtomic(root, "not a directory");
 
     await expect(refusal(filesystem)).resolves.toBe("non-empty-unowned-root");
@@ -371,7 +379,7 @@ describe("ensureOwnedRoot on a real filesystem", () => {
   });
 
   it("accepts a root reached through a symlinked ancestor", async () => {
-    // The ordinary case this must not fail on: `/tmp` is itself a symlink on macOS, and
+    // why: The ordinary case this must not fail on: `/tmp` is itself a symlink on macOS, and
     // every temporary home lives under it. Only the root and its marker are checked
     // without following links -- comparing realpath against the configured path would
     // refuse a perfectly healthy machine.
@@ -402,7 +410,7 @@ describe("ensureOwnedRoot on a real filesystem", () => {
   });
 
   it("gives every daemon racing to create one root the same root and marker", async () => {
-    // Three daemons starting at once on a fresh home, against a real kernel. Creating the
+    // why: Three daemons starting at once on a fresh home, against a real kernel. Creating the
     // root in place makes two of them refuse it -- the loser sees an unmarked directory,
     // or the winner's half-written marker, and calls it somebody else's data.
     const filesystem = new NodeFilesystem();
@@ -428,7 +436,6 @@ describe("ensureOwnedRoot on a real filesystem", () => {
   });
 });
 
-/** Records what the root held the first moment it existed at all. */
 class ObservingFilesystem extends MemoryFilesystem {
   rootContentsWhenItAppeared: readonly string[] | undefined;
   readonly #root: string;
@@ -460,7 +467,6 @@ class ObservingFilesystem extends MemoryFilesystem {
   }
 }
 
-/** No room for the marker, so the create path has to unwind everything it built. */
 class FullDiskFilesystem extends MemoryFilesystem {
   constructor(owner: number) {
     super(undefined, owner);
@@ -477,7 +483,6 @@ class FullDiskFilesystem extends MemoryFilesystem {
   }
 }
 
-/** Something replaces the root in the instant between it being published and being used. */
 class SwappedRootFilesystem extends MemoryFilesystem {
   constructor(owner: number) {
     super(undefined, owner);
@@ -489,7 +494,7 @@ class SwappedRootFilesystem extends MemoryFilesystem {
   }
 }
 
-/** `mkdir` under a restrictive umask: the mode is a request the umask subtracts from. */
+/** why: `mkdir` under a restrictive umask: the mode is a request the umask subtracts from. */
 class UmaskedFilesystem extends MemoryFilesystem {
   async mkdir(path: string, options: { readonly mode?: number } = {}): Promise<void> {
     await super.mkdir(path, { mode: (options.mode ?? 0o777) & ~0o277 });
@@ -518,7 +523,7 @@ class RefusingRenameFilesystem extends MemoryFilesystem {
 }
 
 /**
- * Reports the root as absent exactly once, so the first `mkdir` loses a race it could not
+ * why: Reports the root as absent exactly once, so the first `mkdir` loses a race it could not
  * have seen coming -- the window every check-then-create has.
  */
 class RacingFilesystem extends MemoryFilesystem {

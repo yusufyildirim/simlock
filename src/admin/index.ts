@@ -1,15 +1,22 @@
 /**
- * `simlock/admin` (ADR 0003 §10). Extends `simlock/client`'s agent surface with the `admin`
+ * why: `simlock/admin` (ADR 0003 §10). Extends `simlock/client`'s agent surface with the `admin`
  * rows of ADR §3's operation matrix. The split from `simlock/client` is by import path only --
  * the daemon's own role check is what actually stops an agent-role session from calling one of
  * these; nothing here enforces roles client-side beyond simply not exposing the methods.
  */
-import { NodeIpcTransport, type IpcConnection, type IpcConnector } from "../ports/index.js";
+import {
+  NodeIpcTransport,
+  type Clock,
+  type IpcConnection,
+  type IpcConnector,
+  type WebSocketClientConnector,
+} from "../ports/index.js";
 import {
   connectSimlockClient,
   type ConnectOptions,
   type SimlockAdminClient,
 } from "../simlock-client/client.js";
+import { remoteConnectOptions } from "../simlock-client/remote-connector.js";
 
 export type {
   AlertsTestInput,
@@ -55,6 +62,10 @@ export type {
   EventsUnsubscribeOutput,
   InstallComponentOnWorkersOptions,
   InstallComponentOptions,
+  MakeSeedOptions,
+  SeedMakeInput,
+  SeedMakeOutput,
+  SeedProgressUpdate,
   LeaseCancelInput,
   LeaseCancelOutput,
   LeaseGrant,
@@ -64,6 +75,8 @@ export type {
   LeaseReleaseAllOutput,
   LeaseReleaseInput,
   LeaseReleaseOutput,
+  LeaseReleaseRunInput,
+  LeaseReleaseRunOutput,
   LeaseRenewInput,
   LeaseRecord,
   LeaseRequestInput,
@@ -109,6 +122,13 @@ export interface ConnectSimlockAdminOptions {
   readonly ipc?: IpcConnector;
   readonly principal?: string;
   readonly credential?: string;
+  readonly url?: string;
+  readonly token?: string;
+  /** Lets `url` name an `http://` farm on any host; the token then travels unencrypted. Ignored without `url`. */
+  readonly allowInsecureHttp?: boolean;
+  readonly webSocket?: WebSocketClientConnector;
+  readonly clock?: Clock;
+  readonly signal?: AbortSignal;
 }
 
 /** Opens one connection to the daemon and completes the `hello` handshake, requesting the
@@ -116,6 +136,8 @@ export interface ConnectSimlockAdminOptions {
 export async function connectSimlockAdmin(
   options: ConnectSimlockAdminOptions,
 ): Promise<SimlockAdminClient> {
+  const remote = remoteConnectOptions(options);
+  if (remote !== undefined) return connectSimlockClient(remote, true);
   const resolved: ConnectOptions = {
     ...(options.connection === undefined ? {} : { connection: options.connection }),
     ...(options.connection === undefined

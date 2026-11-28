@@ -1,20 +1,27 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "node:net";
 import { FakeDriver, fakeDeviceDataTables } from "../core/testing.js";
-import { FakeClock, JsonLinesLogger, MemoryFilesystem, MemoryLogSink } from "../ports/index.js";
+import {
+  FakeClock,
+  FakeDirectoryAccessReader,
+  JsonLinesLogger,
+  MemoryFilesystem,
+  MemoryLogSink,
+} from "../ports/index.js";
 import { startDaemon, type StartDaemonOptions } from "./main.js";
 import { startOnFreePort } from "../test-support/loopback-port.js";
 import type { DaemonServer } from "./server.js";
+import { removeDirectory } from "../test-support/remove-directory.js";
 
 export const runningDaemons: DaemonServer[] = [];
 
 export const temporaryDirectories: string[] = [];
 
-// why: a standalone worker serves HTTP and agent-device by default (ADR 0046); a test that asks for neither pins them off, and two daemons would clash on port 4701.
+// why: a standalone worker serves HTTP and agent-device by default (ADR 0046), and a macOS worker checks fseventsd (ADR 0088); a test that asks for neither pins them off, and two daemons would clash on port 4701.
 export const STANDALONE_OFF = {
-  capabilities: { "agent-device": { enabled: false } },
+  capabilities: { "agent-device": { enabled: false }, fseventsd: { enabled: false } },
   http: { enabled: false },
 } as const;
 
@@ -38,6 +45,8 @@ export async function start(
       dataDirectory: directory,
       drivers: [new FakeDriver({ availableOsVersions: ["26.5"], clock, platform: "ios" })],
       deviceDataTables: fakeDeviceDataTables,
+      // why: on Windows the real reader would start PowerShell for every test daemon.
+      directoryAccess: new FakeDirectoryAccessReader({ user: "S-1-5-21-1-2-3-1001", entries: [] }),
       filesystem: new MemoryFilesystem(),
       hostLoadProbe: null,
       logger,
@@ -158,7 +167,8 @@ function connectClient(socketPath: string): Promise<MinimalClient> {
 
 export async function connectRetrying(
   socketPath: string,
-  timeoutMs = 2_000,
+  // why: a Windows runner under a full parallel run binds the pipe seconds after the start call.
+  timeoutMs = 10_000,
 ): Promise<MinimalClient> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -187,6 +197,7 @@ export async function startGateway(
   const clock = new FakeClock(1_000);
   const { started: daemon } = await startOnFreePort((port) =>
     startDaemon({
+      hostLoadProbe: null,
       clock,
       configOverrides: { http: { enabled: true, host: "127.0.0.1", port } },
       role: "gateway",
@@ -204,7 +215,5 @@ export async function startGateway(
 
 export async function stopDaemons(): Promise<void> {
   await Promise.all(runningDaemons.splice(0).map((daemon) => daemon.stop("test")));
-  await Promise.all(
-    temporaryDirectories.splice(0).map((path) => rm(path, { force: true, recursive: true })),
-  );
+  await Promise.all(temporaryDirectories.splice(0).map((path) => removeDirectory(path)));
 }

@@ -13,12 +13,12 @@ export { lineOf } from "../leasing/index.js";
 export type { LeaseRequestOptions } from "../leasing/index.js";
 export { RequestCancelledError, RequesterAlreadyLeasedError } from "../leasing/index.js";
 
-/** `worker` is optional because this queue never grants; the coordinator stamps it later. */
+/** why: `worker` is optional because this queue never grants; the coordinator stamps it later. */
 export type FleetLeaseRecord = LeaseRecord & {
   readonly worker?: { readonly id: string; readonly label?: string };
 };
 
-/** `device` and `timing` are `unknown`: the gateway only relays them. */
+/** why: `device` and `timing` are `unknown`: the gateway only relays them. */
 export interface FleetLeaseGrant {
   readonly device: unknown;
   readonly environment: Readonly<Record<string, string>>;
@@ -37,12 +37,12 @@ export interface FleetWaiter {
 export interface FleetQueueOptions {
   readonly clock: Clock;
   readonly idGenerator: IdGenerator;
-  /** Reports the timeout only; it does not wake the dispatch loop for the waiters behind. */
+  /** why: Reports the timeout only; it does not wake the dispatch loop for the waiters behind. */
   readonly onTimeout?: (waiter: FleetWaiter) => void;
   readonly onDepthChange?: ((depth: number, line: "virtual" | "physical") => void) | undefined;
 }
 
-/** `WaitQueue` has no fleet awareness; every waiter reaching here was minted by this queue, so the cast holds. */
+/** why: `WaitQueue` has no fleet awareness; every waiter reaching here was minted by this queue, so the cast holds. */
 function asFleet<Value>(value: Value): Value extends undefined ? undefined : FleetWaiter {
   return value as never;
 }
@@ -51,6 +51,8 @@ export class FleetQueue {
   readonly #queue: WaitQueue;
   /** why: the priority the admission command answered, kept by waiter; a waiter with none has 0. */
   readonly #priorities = new WeakMap<object, number>();
+  /** why: a run release reached this request after a worker took it, so its grant is given back at once; kept by waiter. */
+  readonly #releaseAtGrant = new WeakSet<object>();
 
   constructor(options: FleetQueueOptions) {
     this.#queue = new WaitQueue({
@@ -84,6 +86,10 @@ export class FleetQueue {
     return this.#queue.pendingPlatforms(requesterId);
   }
 
+  pending(): readonly FleetWaiter[] {
+    return this.#queue.pending().map((waiter) => asFleet(waiter));
+  }
+
   findPendingWaiter(requesterId: string, platform?: Platform): FleetWaiter | undefined {
     return asFleet(this.#queue.findPendingWaiter(requesterId, platform));
   }
@@ -97,6 +103,14 @@ export class FleetQueue {
     const waiter = this.#queue.create(request, options, id);
     this.#priorities.set(waiter, priority);
     return asFleet(waiter);
+  }
+
+  markReleaseAtGrant(waiter: FleetWaiter): void {
+    this.#releaseAtGrant.add(waiter);
+  }
+
+  releasesAtGrant(waiter: FleetWaiter): boolean {
+    return this.#releaseAtGrant.has(waiter);
   }
 
   positionOf(waiter: FleetWaiter): number {

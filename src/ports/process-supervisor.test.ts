@@ -15,7 +15,7 @@ function nodeSupervisor(): NodeProcessSupervisor {
 }
 
 /**
- * Runs a process to completion and hands back the pid it no longer occupies. `wait()` can
+ * why: Runs a process to completion and hands back the pid it no longer occupies. `wait()` can
  * settle on the stdio close that precedes the OS reaping the child, so callers still have
  * to wait for the pid itself to go.
  */
@@ -49,7 +49,7 @@ describe("NodeProcessSupervisor", () => {
   it.each([0, -1, -4242, 7.5, Number.NaN, 2 ** 31])(
     "reports a pid that addresses no single process as not alive (%s)",
     (pid) => {
-      // `process.kill(0, ...)` signals this daemon's whole process group and `-1` every
+      // why: `process.kill(0, ...)` signals this daemon's whole process group and `-1` every
       // process the user owns, so a pid read back from a corrupt record on disk must never
       // reach it. Answering "alive" is what would send the caller looking for it with a
       // SIGKILL.
@@ -64,6 +64,76 @@ describe("NodeProcessSupervisor", () => {
 
     expect(kill).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["win32", true, true],
+    ["win32", false, false],
+    ["linux", true, false],
+  ] as const)(
+    "on %s, a signal with tree %s ends the process and what it started through PowerShell: %s",
+    (platform, tree, throughPowerShell) => {
+      const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+      const runner = new ScriptedProcessRunner(
+        throughPowerShell
+          ? [
+              {
+                match: { args: [/.*/, /.*/, /.*/, /.*/], command: "powershell.exe" },
+                result: { code: 0, stderr: "", stdout: "" },
+              },
+            ]
+          : [],
+      );
+
+      new NodeProcessSupervisor({ platform, processRunner: runner }).signal(4242, "SIGTERM", {
+        tree,
+      });
+
+      expect(runner.calls.map((call) => call.command)).toEqual(
+        throughPowerShell ? ["powershell.exe"] : [],
+      );
+      expect(kill).toHaveBeenCalledTimes(throughPowerShell ? 0 : 1);
+      const encoded = runner.calls[0]?.args.at(-1);
+      if (encoded !== undefined) {
+        const script = Buffer.from(encoded, "base64").toString("utf16le");
+        expect(script, "only processes that started after their parent are listed").toContain(
+          "Where-Object { $_.CreationDate -ge $parent.CreationDate }",
+        );
+        expect(script, "grandchildren are ended too").toContain("$grandchildren");
+        expect(script).toContain("ProcessId = 4242");
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "never finishes",
+      result: { code: null, stderr: "", stdout: "", endedBy: "timeout" as const },
+      signalled: true,
+    },
+    {
+      name: "exits because the wrapper is already gone",
+      result: { code: 1, stderr: "gone", stdout: "" },
+      signalled: false,
+    },
+  ])(
+    "when the PowerShell call that ends its tree $name, the wrapper is signalled: $signalled",
+    async ({ result, signalled }) => {
+      const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+      const runner = new ScriptedProcessRunner([
+        { match: { args: [/.*/, /.*/, /.*/, /.*/], command: "powershell.exe" }, result },
+      ]);
+
+      new NodeProcessSupervisor({ platform: "win32", processRunner: runner }).signal(
+        4242,
+        "SIGTERM",
+        { tree: true },
+      );
+
+      await vi.waitFor(() => expect(runner.calls).toHaveLength(1));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(kill).toHaveBeenCalledTimes(signalled ? 1 : 0);
+    },
+  );
 
   it("treats signalling a process that is already gone as a no-op", async () => {
     const supervisor = nodeSupervisor();
@@ -143,11 +213,23 @@ describe("NodeProcessSupervisor.commandLine", () => {
   );
 
   it.each([
-    ["linux", "exits non-zero", "ps", posixRead, { code: 1 }],
+    ["linux", "exits non-zero", "ps", posixRead, { code: 1, stdout: "/usr/bin/node a.js\n" }],
     ["linux", "prints nothing", "ps", posixRead, { stdout: "\n" }],
-    ["win32", "exits non-zero", "powershell.exe", windowsRead, { code: 1 }],
+    [
+      "win32",
+      "exits non-zero",
+      "powershell.exe",
+      windowsRead,
+      { code: 1, stdout: "node a.js\r\n" },
+    ],
     ["win32", "prints nothing", "powershell.exe", windowsRead, { stdout: "\r\n" }],
-    ["win32", "is ended at its time limit", "powershell.exe", windowsRead, { code: null }],
+    [
+      "win32",
+      "is ended at its time limit",
+      "powershell.exe",
+      windowsRead,
+      { code: null, stdout: "node a.js\r\n" },
+    ],
   ] as const)(
     "answers undefined on %s when the read %s",
     async (platform, _case, command, args, result) => {

@@ -23,6 +23,8 @@ import {
   Nuke,
   PassthroughRefusedError,
   type CatalogReader,
+  type Driver,
+  type VirtualSpec,
   type MemoryPressureReader,
   type PassthroughResolver,
 } from "../core/index.js";
@@ -42,7 +44,26 @@ import { openMemoryStateDatabase } from "../auth/testing.js";
 import type { DispatcherOptions, DispatchSession } from "./dispatcher.js";
 import { Dispatcher } from "./dispatcher.js";
 import { describeLeaseRequestFailure } from "./error-code.js";
+import { deviceModeWiring } from "./worker-composition.js";
 import { createTestEngine, type TestEngine } from "../leasing/testing.js";
+
+/** why: a driver that offers the seed verbs a test scripts, as the real drivers do; `FakeDriver` offers none. */
+class SeedingDriver extends FakeDriver {
+  constructor(
+    options: FakeDriverOptions,
+    private readonly verbs: Required<Pick<Driver, "ensureSeed" | "settleSeed">>,
+  ) {
+    super(options);
+  }
+
+  ensureSeed(spec: VirtualSpec) {
+    return this.verbs.ensureSeed(spec);
+  }
+
+  settleSeed(sourceId: string, options: { readonly signal: AbortSignal }) {
+    return this.verbs.settleSeed(sourceId, options);
+  }
+}
 
 export const gibibyte = 1024 ** 3;
 
@@ -103,6 +124,17 @@ function fakePassthroughOptions(
 
 function withGatewayLabel(config: Config, label: string | undefined): Config {
   return label === undefined ? config : { ...config, gateway: { ...config.gateway, label } };
+}
+
+function withVirtualDevices(
+  config: Config,
+  virtualDevices: Readonly<Partial<Record<"ios" | "android", boolean>>> | undefined,
+): Config {
+  return {
+    ...config,
+    android: { ...config.android, virtualDevices: virtualDevices?.android ?? true },
+    ios: { ...config.ios, virtualDevices: virtualDevices?.ios ?? true },
+  };
 }
 
 function withHttp(config: Config, http: Config["http"] | undefined): Config {
@@ -174,10 +206,20 @@ export async function buildDispatcher(
     /** why: the worker's memory pressure step at the start; a test changes it with `setMemoryPressure`. */
     readonly memoryPressureStep?: MemoryPressureStep;
     readonly warmPool?: Partial<Config["warmPool"]>;
+    /** why: the free disk bytes below which the worker is under disk pressure; a test sets it above what the memory filesystem reports to put the worker there. */
+    readonly diskPressureThreshold?: number;
     /** why: the `ios.defaultMode` `catalog.get` reports. */
     readonly iosDefaultMode?: "slim" | "full";
+    /** why: the `ios.modes` the worker serves; the default mode and the leasing engine follow it as the loader and the daemon's wiring do (ADR 0082 §1). */
+    readonly iosModes?: readonly ("slim" | "full")[];
+    /** why: the `android.defaultImageTag` `config.get` reports. */
+    readonly androidDefaultImageTag?: string;
+    /** why: a platform a test turns `<platform>.virtualDevices` off for (ADR 0084). */
+    readonly virtualDevices?: Readonly<Partial<Record<"ios" | "android", boolean>>>;
     /** why: the two boot deadlines `config.get` reports. */
     readonly bootTimeouts?: { readonly iosFull: number; readonly android: number };
+    /** why: the seed verbs the worker's driver offers, scripted by the test. */
+    readonly seedVerbs?: Required<Pick<Driver, "ensureSeed" | "settleSeed">>;
     readonly components?: Pick<
       ComponentInstaller,
       "claimProvision" | "inProgress" | "install" | "list" | "remove"
@@ -189,10 +231,12 @@ export async function buildDispatcher(
     readonly otherStallDrivers?: readonly FakeDriver[];
     /** why: a second platform's driver for the leasing engine, for a test that leases on both. */
     readonly extraDrivers?: readonly FakeDriver[];
-    readonly engine?: Pick<Parameters<typeof createTestEngine>[0], "defaultModes">;
+    readonly engine?: Pick<Parameters<typeof createTestEngine>[0], "defaultModes" | "logger">;
     readonly physicalDevices?: readonly SeededPhysicalDevice[];
     /** why: rows a test writes to `state.db` before the registry loads. */
     readonly seedState?: (state: StateDatabase) => void;
+    /** why: the `state.db` of an earlier build, for a test that restarts the daemon on it. */
+    readonly state?: StateDatabase;
     readonly presence?: (driverDeviceId: string) => LatestPresence | undefined;
     readonly capabilitySources?: DispatcherOptions["capabilitySources"];
     readonly load?: DispatcherOptions["load"];
@@ -208,7 +252,7 @@ export async function buildDispatcher(
     onReading: () => () => undefined,
   };
   const filesystem = new MemoryFilesystem();
-  const state = await openTestState();
+  const state = overrides.state ?? (await openTestState());
   seedPhysicalDevices(state, overrides.physicalDevices ?? []);
   overrides.seedState?.(state);
   const registry = await loadTestRegistry({
@@ -217,13 +261,17 @@ export async function buildDispatcher(
     idGenerator: sequence(),
     state,
   });
-  const driver = new FakeDriver({
+  const driverOptions: FakeDriverOptions = {
     availableOsVersions: ["26.5"],
     clock,
     platform: "ios",
     ...overrides.driverOptions,
     ...fakePassthroughOptions(overrides.passthroughTool, overrides.passthroughContextSink),
-  });
+  };
+  const driver =
+    overrides.seedVerbs === undefined
+      ? new FakeDriver(driverOptions)
+      : new SeedingDriver(driverOptions, overrides.seedVerbs);
   const baseConfig = withHttp(
     withGatewayLabel(
       testConfig(
@@ -236,19 +284,38 @@ export async function buildDispatcher(
     ),
     overrides.http,
   );
-  const config: Config = {
-    ...baseConfig,
-    warmPool: { ...baseConfig.warmPool, ...overrides.warmPool },
+  const modes = overrides.iosModes;
+  const ios: Config["ios"] = {
+    ...baseConfig.ios,
+    ...(modes === undefined ? {} : { modes }),
     ...(overrides.iosDefaultMode === undefined
-      ? {}
-      : { ios: { ...baseConfig.ios, defaultMode: overrides.iosDefaultMode } }),
+      ? modes?.length === 1
+        ? { defaultMode: modes[0]! }
+        : {}
+      : { defaultMode: overrides.iosDefaultMode }),
     ...(overrides.bootTimeouts === undefined
       ? {}
-      : {
-          android: { ...baseConfig.android, bootTimeoutMs: overrides.bootTimeouts.android },
-          ios: { ...baseConfig.ios, full: { bootTimeoutMs: overrides.bootTimeouts.iosFull } },
-        }),
+      : { full: { bootTimeoutMs: overrides.bootTimeouts.iosFull } }),
   };
+  const config: Config = withVirtualDevices(
+    {
+      ...baseConfig,
+      ...(overrides.androidDefaultImageTag === undefined
+        ? {}
+        : {
+            android: { ...baseConfig.android, defaultImageTag: overrides.androidDefaultImageTag },
+          }),
+      warmPool: { ...baseConfig.warmPool, ...overrides.warmPool },
+      ...(overrides.diskPressureThreshold === undefined
+        ? {}
+        : { diskPressure: { freeBytesThreshold: overrides.diskPressureThreshold } }),
+      ios,
+      ...(overrides.bootTimeouts === undefined
+        ? {}
+        : { android: { ...baseConfig.android, bootTimeoutMs: overrides.bootTimeouts.android } }),
+    },
+    overrides.virtualDevices,
+  );
   const wiring = testComponentWiring({
     clock: clock,
     components: overrides.components,
@@ -261,6 +328,12 @@ export async function buildDispatcher(
     clock,
     config,
     describeFailure: describeLeaseRequestFailure,
+    ...(overrides.iosModes === undefined
+      ? {}
+      : {
+          defaultModes: deviceModeWiring(config).defaultModes,
+          servedModes: deviceModeWiring(config).servedModes,
+        }),
     ...overrides.engine,
     drivers: [driver, ...(overrides.extraDrivers ?? [])],
     eventBus,
@@ -330,6 +403,10 @@ export async function buildDispatcher(
     leases: engine,
     ...(overrides.load === undefined ? {} : { load: overrides.load }),
     ...(overrides.includeNuke === true ? { nuke: new Nuke({ executor: engine, registry }) } : {}),
+    seeds: {
+      resolveSeedSpec: (request) => engine.leasing.resolveSeedSpec(request),
+      settler: engine.core.seedSettler,
+    },
     ...(overrides.warmKinds === undefined ? {} : { warmKinds: overrides.warmKinds }),
     ...(overrides.includeEnrollment === true ? { enrollment: engine.core.enrollment } : {}),
     passthrough: resolvePassthroughOverride(engine, overrides.passthroughOverride),
@@ -346,6 +423,8 @@ export async function buildDispatcher(
   });
   return {
     clock,
+    /** why: the config the dispatcher and the settler share, so a test that lifts disk pressure changes the threshold they both read. */
+    config,
     components: wiring.components,
     dispatcher,
     doctor,

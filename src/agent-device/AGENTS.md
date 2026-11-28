@@ -42,7 +42,7 @@ Front:
 - A reply naming `endedLeases` ends each simlock lease this token holds, as a release does: agent-device sends no release of its own for a lease it ended.
 - A `close` (or batch with one) whose reply names a closed session and no `endedLeases` ends the simlock lease only for an entry allocated again after agent-device forgot it, without `retainOnClose`. An `adopted` entry's close is agent-device's.
 - Standalone `boot` on a leased device is answered by the front; in a batch, agent-device's policy refuses the step.
-- `orientation` on an iOS phone or tablet simulator lease is Simlock's `device.rotate`, answered with agent-device's unconfirmed reply. Everything else forwards it.
+- `orientation` on an iOS phone or tablet simulator lease (foldables excepted) is `device.rotate`, answered unconfirmed. Everything else forwards it.
 
 Lease end and stop:
 
@@ -61,7 +61,7 @@ Local profile ([ADR 0046](../../docs/internal/adr/0046-a-standalone-worker-serve
 3. If the CLI hangs up while the request waits, the front cancels it.
 4. On the grant the front forwards the allocate to agent-device with the granted device's address in place of the CLI's device selectors.
 5. agent-device refuses: the front releases the simlock lease. It accepts: the front keeps a map entry and relays the reply with the granted device added.
-6. Release: agent-device first, then `lease.release`; the lease end then finds no scope.
+6. Release as above; the lease end finds no scope.
 
 ## Flow: through a gateway
 
@@ -77,5 +77,5 @@ Local profile ([ADR 0046](../../docs/internal/adr/0046-a-standalone-worker-serve
 ## Known gaps
 
 - **A call on a phone lease drops the client's instance pins too** (`front/host-link.ts`): they name the simulator daemon.
-- **A rebuilt entry's target is `mobile`** (`adoptable`, `front/host-link.ts`): the worker's registry view carries no class, so after a standalone worker restart a TV or desktop lease no longer matches `devices --target tv`. Through a gateway the class comes from the catalog.
+- **A rebuilt TV lease is `mobile`** to `--target tv`.
 - **Calls that name no lease share the token's tenant**: `session list` and an upload with no lease header see what every run of the token left.

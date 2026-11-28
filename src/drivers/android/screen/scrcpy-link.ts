@@ -2,6 +2,7 @@ import { ScreenUnavailableError } from "../../../core/index.js";
 import type { Clock, ProcessHandle, TcpStream } from "../../../ports/index.js";
 import { ChunkReader, openDeviceSocket } from "./adb-socket.js";
 import type { ScreenTarget } from "./session.js";
+import { errorMessage } from "../../../shared/index.js";
 
 // why: the server refuses to start unless its first argument equals the version it was built as, so
 // this must match the vendored jar byte for byte.
@@ -18,10 +19,6 @@ export const REMOVE_TIMEOUT_MS = 3_000;
 export const CLOSE_DEADLINE_MS = 5_000;
 // why: scrcpy's own client retries its connection every 100 ms while the server starts.
 export const CONNECT_RETRY_MS = 100;
-
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 // why: a stream and a device input each push the one vendored jar to their own per-session path, so
 // the copy and its failure message are one function.
@@ -102,6 +99,25 @@ async function attemptConnection(
     if (error instanceof ScreenUnavailableError) throw error;
     return errorMessage(error);
   }
+}
+
+// why: the control socket is the second the server accepts on its name and carries no zero byte, so it is
+// connected once, after the video's, and is never asked for one; anything but an open socket refuses.
+export async function connectScrcpyControl(
+  request: ScrcpyConnectRequest,
+): Promise<ScrcpyConnection> {
+  const { target, signal } = request;
+  const outcome = await openDeviceSocket({
+    connect: (timeoutMs) => target.connect(timeoutMs),
+    serial: target.serial,
+    signal,
+    service: `localabstract:scrcpy_${request.scidHex}`,
+    timeoutMs: Math.max(1, request.deadlineAt - request.clock.now()),
+  });
+  if (outcome.kind !== "open") throw request.stopped(outcome.reason);
+  if (signal.aborted) outcome.stream.close();
+  else signal.addEventListener("abort", () => outcome.stream.close(), { once: true });
+  return { reader: outcome.reader, stream: outcome.stream };
 }
 
 function sleep(clock: Clock, delayMs: number, signal: AbortSignal): Promise<void> {

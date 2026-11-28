@@ -11,6 +11,7 @@ import {
   type SqliteSchemaOwner,
   SqliteUnavailableError,
 } from "../ports/index.js";
+import { errorMessage } from "../shared/index.js";
 
 export const STATE_DB_NAME = "state.db";
 
@@ -40,7 +41,7 @@ class StateRefusal extends Error {
 }
 
 function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessage(error);
 }
 
 function damaged(path: string, detail: string, cause: unknown): StateRefusal {
@@ -67,7 +68,7 @@ export async function openStateDatabase(options: OpenStateDatabaseOptions): Prom
     const oldFile = join(dataDirectory, name);
     if (await filesystem.exists(oldFile)) {
       throw new StateRefusal(
-        `Found ${oldFile}, which this Simlock no longer reads. To upgrade: ${options.upgradeStep.replaceAll("<path>", oldFile)} See https://callstackincubator.github.io/simlock/docs/worker/running-the-daemon#upgrade-simlock.`,
+        `Found ${oldFile}, which this Simlock no longer reads. To upgrade: ${options.upgradeStep.replaceAll("<path>", oldFile)} See https://incubator.callstack.com/simlock/docs/worker/daemon#from-a-version-that-used-statejson.`,
       );
     }
   }

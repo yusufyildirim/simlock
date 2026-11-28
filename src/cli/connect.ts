@@ -1,5 +1,6 @@
 import type { SimlockAdminClient } from "../admin/index.js";
-import type { CliEnvironment } from "./types.js";
+import { UsageError } from "./errors.js";
+import type { CliEnvironment, RemoteFarm } from "./types.js";
 
 const ADMIN_TOKEN_FILE_READ_ATTEMPTS = 3;
 const ADMIN_TOKEN_FILE_RETRY_DELAY_MS = 50;
@@ -36,11 +37,65 @@ function writeAgentFallbackNotice(environment: CliEnvironment, source: Credentia
   environment.stderr.write(`${JSON.stringify({ notice })}\n`);
 }
 
+// why: the one CLI check of a farm URL with the caller's opt-in, shared by every command that names a farm, so each refuses the same input with the same words and none checks it a second time without the opt-in.
+export async function checkedFarmOrigin(
+  text: string,
+  opt: Pick<RemoteFarm, "allowInsecureHttpFlag" | "allowInsecureHttpVariable">,
+): Promise<{ url: string; allowInsecureHttp: boolean }> {
+  const { checkedFarmUrl, FarmUrlError } = await import("../simlock-client/farm-url.js");
+  const variable = opt.allowInsecureHttpVariable;
+  if (variable !== undefined && variable !== "" && variable !== "1") {
+    throw new UsageError("SIMLOCK_ALLOW_INSECURE_HTTP must be 1, or unset");
+  }
+  const allowInsecureHttp = opt.allowInsecureHttpFlag || variable === "1";
+  try {
+    const url = checkedFarmUrl(text, "--url", {
+      allowed: allowInsecureHttp,
+      hint: "pass --allow-insecure-http or set SIMLOCK_ALLOW_INSECURE_HTTP=1",
+    });
+    return { allowInsecureHttp, url };
+  } catch (error: unknown) {
+    if (error instanceof FarmUrlError) throw new UsageError(error.message);
+    throw error;
+  }
+}
+
+// why: remote mode needs a valid URL and a token before anything connects, for a command that connects (`connectFarm`), for `simlock mcp`, which connects only on a tool call, and for the HTTP commands (`simlock files`), so all refuse the same input with the same words.
+export async function checkedFarm(
+  farm: RemoteFarm,
+): Promise<{ url: string; token: string; allowInsecureHttp: boolean }> {
+  const { farmTokenFits } = await import("../simlock-client/farm-url.js");
+  const { allowInsecureHttp, url } = await checkedFarmOrigin(farm.url, farm);
+  if (farm.token === undefined || !farmTokenFits(farm.token)) {
+    throw new UsageError("No token: pass --token or set SIMLOCK_TOKEN");
+  }
+  return { allowInsecureHttp, token: farm.token, url };
+}
+
+// why: remote mode never falls back to an agent session or launches a daemon (ADR 0081 §3): the token decides the role, and there is no local daemon to fall back to.
+async function connectFarm(
+  environment: CliEnvironment,
+  farm: RemoteFarm,
+): Promise<SimlockAdminClient> {
+  const [{ connectSimlockAdmin }, { allowInsecureHttp, token, url }] = await Promise.all([
+    import("../admin/index.js"),
+    checkedFarm(farm),
+  ]);
+  return connectSimlockAdmin({
+    allowInsecureHttp,
+    clock: environment.clock,
+    token,
+    url,
+    webSocket: environment.webSocket,
+  });
+}
+
 export async function connectDaemonClient(
   environment: CliEnvironment,
   tokenFlag: string | undefined,
   options: { readonly launch?: boolean; readonly untilStarted?: boolean } = {},
 ): Promise<SimlockAdminClient> {
+  if (environment.remote !== undefined) return connectFarm(environment, environment.remote);
   const connect: (
     resolveCredential: () => Promise<string | undefined>,
   ) => Promise<SimlockAdminClient> =

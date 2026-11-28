@@ -46,6 +46,18 @@ export function baselineMismatchOf(worker: WorkerView, request: RoutableRequest)
 }
 
 /**
+ * why: ADR 0082 §4: whether the worker serves the iOS mode the request names or a baseline gives it
+ * (`withBaseline`). A request with no mode, a physical one, another platform, or a catalog without
+ * `modes` (a worker that serves both, or one from before the field) is served.
+ */
+export function servesMode(worker: WorkerView, request: RoutableRequest): boolean {
+  if (request.physical === true) return true;
+  const { mode } = withBaseline(worker, request);
+  const modes = catalogOf(worker, request)?.modes;
+  return mode === undefined || modes === undefined || modes.includes(mode);
+}
+
+/**
  * why: ADR 0061 §5: a request naming a baseline takes the baseline's model, exact OS, mode and
  * image tag, so it is read as that request on a worker that holds the baseline; the class is
  * dropped because the model is named. A request naming none, or a worker without the baseline,
@@ -64,18 +76,12 @@ export function withBaseline(worker: WorkerView, request: RoutableRequest): Rout
   };
 }
 
-/** The first model of the entry that could serve the request: a pairing in the OS constraint. */
 function servingModel(catalog: PlatformEntry, request: RoutableRequest): string | undefined {
   return candidates(catalog, request).find((model) =>
     pairedRuntimesOf(catalog, model, request).some((runtime) => osFits(runtime, request)),
   );
 }
 
-/**
- * What a ready device must satisfy, on this worker, to serve the request (ADR 0015 §6, §8): the
- * core's `fits` over a requirement built from the worker's own catalog. `undefined` when the
- * worker cannot serve the request. The mode is not part of it; `warm-hit` keeps that rule.
- */
 export function deviceFit(
   worker: WorkerView,
   request: RoutableRequest,
@@ -84,20 +90,55 @@ export function deviceFit(
   const narrowed = withBaseline(worker, request);
   const catalog = catalogOf(worker, narrowed);
   if (catalog === undefined) return undefined;
-  const model = servingModel(catalog, narrowed);
+  if (servingModel(catalog, narrowed) === undefined) return undefined;
+  const defaulted = withDefaultImageTag(worker, catalog, narrowed);
+  const effective = defaulted.request;
+  const model = servingModel(defaulted.catalog, effective);
   if (model === undefined) return undefined;
   const entry = baselineEntry(worker, request);
   const requirement: DeviceRequirement = {
-    imageTag: narrowed.imageTag,
-    osVersion: osRequirement(catalog, model, narrowed),
-    platform: narrowed.platform,
+    imageTag: effective.imageTag,
+    osVersion: osRequirement(defaulted.catalog, model, effective),
+    platform: effective.platform,
     target:
-      narrowed.model === undefined
-        ? { class: wantedClass(narrowed), kind: "class" }
+      effective.model === undefined
+        ? { class: wantedClass(effective), kind: "class" }
         : { kind: "model", model },
     ...(entry === undefined ? {} : { baseline: { name: entry.name, version: entry.version } }),
   };
   return (spec) => fits(requirement, spec, (listed) => modelClass(catalog, listed));
+}
+
+/**
+ * why: ADR 0078 I4, I7: a worker resolves a tagless virtual Android request, with no baseline, as
+ * if it named the worker's default image tag when a serving model has an image of it built for the
+ * worker's CPU, else as the request came, so a ready device is warm for it with that tag only
+ * then. The catalog returned is the one the attempt reads: host-CPU images only when it took the
+ * tag; a worker that reports no host keeps them all.
+ */
+function withDefaultImageTag(
+  worker: WorkerView,
+  catalog: PlatformEntry,
+  request: RoutableRequest,
+): { readonly request: RoutableRequest; readonly catalog: PlatformEntry } {
+  const asCame = { request, catalog };
+  const { defaultImageTag } = catalog;
+  if (request.platform !== "android" || request.imageTag !== undefined) return asCame;
+  if (request.baseline !== undefined || defaultImageTag === undefined) return asCame;
+  const abi = worker.host === undefined ? undefined : hostAbiOf(worker.host.arch);
+  const hostCatalog =
+    abi === undefined
+      ? catalog
+      : { ...catalog, images: (catalog.images ?? []).filter((image) => image.abi === abi) };
+  const tagged = { ...request, imageTag: defaultImageTag };
+  return servingModel(hostCatalog, tagged) === undefined
+    ? asCame
+    : { request: tagged, catalog: hostCatalog };
+}
+
+/** why: the worker's `hostAbiFor` (src/drivers/android/index.ts:898), which the gateway cannot import: arm64 runs `arm64-v8a` images, any other CPU `x86_64`. */
+function hostAbiOf(arch: string): string {
+  return arch === "arm64" ? "arm64-v8a" : "x86_64";
 }
 
 function osRequirement(
@@ -113,10 +154,6 @@ function osRequirement(
   return { kind: "installed", versions: newest === undefined ? [] : [newest] };
 }
 
-/**
- * The models that could serve the request, before pairing: the one an exact request names, or
- * every model of the requested class, in catalog order.
- */
 function candidates(catalog: PlatformEntry, request: RoutableRequest): readonly string[] {
   if (request.model !== undefined) {
     const model = findCatalogModel(catalog, request.model);
@@ -126,12 +163,11 @@ function candidates(catalog: PlatformEntry, request: RoutableRequest): readonly 
   return catalog.models.filter((model) => modelClass(catalog, model) === wanted);
 }
 
-/** The class a request without a model means: the one it names, `phone` for neither. */
 export function wantedClass(request: RoutableRequest): DeviceClass {
   return requestedClass({ class: request.class });
 }
 
-/** The OS constraint a request names, or `undefined` for none. A string the grammar refuses can
+/** why: The OS constraint a request names, or `undefined` for none. A string the grammar refuses can
  * never reach here through the contract; it is read as exact, which no runtime matches. */
 function osConstraintOf(request: RoutableRequest): OsConstraint | undefined {
   if (request.osVersion === undefined) return undefined;
@@ -144,10 +180,6 @@ function osFits(runtime: string, request: RoutableRequest): boolean {
   return constraint === undefined || satisfies(runtime, constraint);
 }
 
-/**
- * The runtimes the model pairs with. A request naming an image tag counts only the runtimes for
- * which the catalog's `images` lists an image of that tag.
- */
 function pairedRuntimesOf(
   catalog: PlatformEntry,
   model: string,
@@ -180,16 +212,10 @@ export function physicalMatch(
   });
 }
 
-/** Whether the worker's catalog has an entry for the request's platform. */
 export function hasPlatform(worker: WorkerView, request: RoutableRequest): boolean {
   return catalogOf(worker, request) !== undefined;
 }
 
-/**
- * Whether the worker lists the requested model, by name or alias in any letter case, or, for a
- * class request, any model of the class, whatever runtimes it pairs with. The table of ADR 0009
- * §4 tells a missing model from a missing runtime with it.
- */
 export function listsModel(worker: WorkerView, request: RoutableRequest): boolean {
   const narrowed = withBaseline(worker, request);
   const catalog = catalogOf(worker, narrowed);

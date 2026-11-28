@@ -29,6 +29,7 @@ import { pruneHistory, totalEventBytes } from "./prune.js";
 import { rebuildProjections } from "./rebuild.js";
 import { setAsideDamagedHistory } from "./set-aside.js";
 import { isMarkedRebuilding, migrateProjection } from "./versions.js";
+import { errorMessage } from "../shared/index.js";
 
 export { HISTORY_DB_NAME } from "./names.js";
 export { HISTORY_PROJECTIONS, openUsageReads } from "./projections/index.js";
@@ -93,6 +94,8 @@ export interface EventHistoryOptions {
   readonly config: { readonly retention: number; readonly maxBytes: number };
   readonly projections: readonly HistoryProjectionDefinition[];
   readonly projectionOptions: HistoryProjectionOptions;
+  /** why: an e2e test holds the rebuild until it has proved what the daemon does meanwhile; production leaves it out. */
+  readonly beforeRebuild?: (isStopped: () => boolean) => Promise<void>;
 }
 
 interface RunningProjection {
@@ -101,7 +104,7 @@ interface RunningProjection {
 }
 
 function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return errorMessage(error);
 }
 
 class EventHistory implements EventHistoryHandle {
@@ -296,6 +299,8 @@ class EventHistory implements EventHistoryHandle {
 
   async #rebuild(database: SqliteDatabase, targets: RunningProjection[]): Promise<void> {
     try {
+      await this.#options.beforeRebuild?.(() => this.#stopped);
+      if (this.#stopped) return;
       const outcome = await rebuildProjections({
         database,
         isStopped: () => this.#stopped,

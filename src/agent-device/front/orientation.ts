@@ -13,6 +13,7 @@ import {
 import type { RpcRead } from "../shared/rpc.js";
 import { asRecord, commandName } from "../shared/selectors.js";
 import type { FrontContext } from "./context.js";
+import { errorMessage } from "../../shared/index.js";
 
 // why: these say the lease is not one Simlock can rotate (or no longer knows), so agent-device answers as it does for any other lease.
 const FORWARDED_CODES: ReadonlySet<string> = new Set([
@@ -49,7 +50,7 @@ function unconfirmed(name: string) {
 }
 
 /**
- * why: agent-device's own rotation goes through its XCTest runner, which leaves taps missing; on an iOS phone or tablet simulator Simlock's input helper turns it instead. Undefined means the command is agent-device's to answer.
+ * why: agent-device's own rotation goes through its XCTest runner, which leaves taps missing; on an iOS phone or tablet simulator (not a foldable) Simlock's input helper turns it instead. Undefined means the command is agent-device's to answer.
  */
 export async function answerOrientation(
   context: FrontContext,
@@ -84,7 +85,7 @@ export async function answerOrientation(
     if (code === "WORKER_UNREACHABLE") {
       return markUnreachableAnswer(frontReply(workerUnreachable(), read));
     }
-    return frontReply(failure(error instanceof Error ? error.message : String(error)), read);
+    return frontReply(failure(errorMessage(error)), read);
   }
   return successReply(unconfirmed(agentDeviceName(parsed.orientation)), read);
 }

@@ -2,6 +2,7 @@ import type { Clock, TimerHandle } from "../ports/index.js";
 import type { CapturedStream } from "./feed.js";
 import type { StreamCaller } from "./caller.js";
 import { noSuchStream, StreamRefusalError } from "./refusal.js";
+import { errorMessage } from "../shared/index.js";
 
 // why: a stream is asked for by the device it films; `workerId` is absent on the relay door, where the
 // gateway has already chosen the worker.
@@ -24,6 +25,11 @@ export interface LeaseStreamTarget {
   readonly deviceId?: undefined;
 }
 
+// why: the header a worker's answer carries to promise a key frame at least every 5 s, the only thing
+// that lets a gateway share one relay between viewers.
+export const KEYFRAME_HEADER = "simlock-stream-keyframe-ms";
+export const KEYFRAME_PROMISE_MS = 5000;
+
 export interface StreamLink {
   serve(target: StreamTarget, caller: StreamCaller, signal: AbortSignal): Promise<CapturedStream>;
 }
@@ -32,6 +38,9 @@ export interface StreamServiceOptions {
   readonly link: StreamLink;
   // why: the clock an `expiresAt` deadline runs on; a door with none cannot end a stream at a time.
   readonly clock?: Clock;
+  // why: on for a worker, whose captures send a key frame at least every 5 s; a gateway makes no such promise
+  // of its own, so its answer to a viewer never carries the header.
+  readonly promisesKeyframes?: boolean;
   readonly logger?: {
     info(message: string, fields?: Record<string, unknown>): void;
     warn(message: string, fields?: Record<string, unknown>): void;
@@ -89,11 +98,7 @@ export async function handleStreamRequest(
     const refusal =
       error instanceof StreamRefusalError
         ? error
-        : new StreamRefusalError(
-            500,
-            "INTERNAL",
-            error instanceof Error ? error.message : String(error),
-          );
+        : new StreamRefusalError(500, "INTERNAL", errorMessage(error));
     options.logger?.warn("Screen stream refused", {
       ...targetFields(target),
       code: refusal.code,
@@ -112,6 +117,7 @@ export async function handleStreamRequest(
     options.clock === undefined || expiresAt === undefined
       ? stream
       : endingAt(stream, options.clock, expiresAt),
+    options.promisesKeyframes === true,
   );
 }
 
@@ -155,11 +161,11 @@ function endingAt(stream: CapturedStream, clock: Clock, expiresAt: number): Capt
   return { ...stream, body };
 }
 
-export function streamResponse(stream: CapturedStream): Response {
+export function streamResponse(stream: CapturedStream, promisesKeyframes = false): Response {
   const { meta } = stream;
   // why: the codec and size are headers as well as the body's first frame, because a browser must
   // decide how to read a body before it has read any of it, and because a gateway reads the headers
-  // instead of the body -- which is what lets it relay video without touching a video byte.
+  // first, before it has any frame to read.
   return new Response(stream.body, {
     headers: {
       "cache-control": "no-store",
@@ -168,6 +174,7 @@ export function streamResponse(stream: CapturedStream): Response {
       "simlock-stream-fps": String(meta.fps),
       "simlock-stream-height": String(meta.height),
       "simlock-stream-width": String(meta.width),
+      ...(promisesKeyframes ? { [KEYFRAME_HEADER]: String(KEYFRAME_PROMISE_MS) } : {}),
     },
     status: 200,
   });

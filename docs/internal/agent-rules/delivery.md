@@ -29,7 +29,14 @@ it before anything else happens to it.
 | `refactor:ready`   | maintainer, or the routine (18)     | An agent may build it.                                    |
 | `refactor:blocked` | agent, on a blocked handoff         | Waiting on the maintainer to clear a blocker.             |
 
-Four labels sit outside that scheme. `flaky-test` marks a bug that names a
+Five labels sit outside that scheme. `upstream` marks a `<kind>:blocked`
+issue whose blocker is an issue or PR in a dependency, linked from its
+`## Waiting on upstream` comment (one `Upstream: <owner>/<repo>#<n>
+(<package>)` line per link). The maintainer, or an agent on the
+maintainer's request, posts that comment and adds the label together with
+`<kind>:blocked`; the weekly `check-upstream` routine reads
+those links and says when they are fixed in a release, and only the
+maintainer moves the issue back. `flaky-test` marks a bug that names a
 test failing without a code change (testing rule 5). `needs-hardware` marks
 a pull request parked because a Done when line needs a slow-lane run that
 has not happened (rule 16). `fast-track` marks a bug the fast track set
@@ -224,9 +231,9 @@ is open, done means closed as completed.
 14. **Review before ready.** Every PR starts in draft and leaves it only
     after [the review protocol](../REVIEW.md): independent spec, code and
     claims lenses on a pinned commit, rules and briefs from the PR base, and
-    at most one full round, one targeted round 2 and one fix-check. A PR
-    with an open blocking finding or an incomplete assessment at the cap
-    stays in draft for the maintainer.
+    at most one full round, one targeted round 2, one fix-check and the
+    protocol's one extension. A PR with an open blocking finding or an
+    incomplete assessment at the cap stays in draft for the maintainer.
 
 15. **An agent merges only through the gate, and a feature merges as one
     stack.** `.agents/scripts/merge-pr.sh`
@@ -260,7 +267,13 @@ is open, done means closed as completed.
     last review round passed (no blocking finding open), so review fixes do
     not each cost a lane run. A failure starts a loop: a fix run that may
     rerun the failing tests on the lane, then the whole lane again, until it
-    passes or six lane runs have failed. The loop's fixes are commits on the
+    passes or six lane runs have failed. A failing test the PR did not
+    change, which fails the same way at the PR's merge base, is not the
+    PR's: it gets a `bug:new` issue and no fix, and holds the PR only when
+    a Done when line rests on it. After two fixes for one test have failed
+    on the lane, the fix run first tests what they assumed; an expectation of the
+    spec that does not hold on the machine is a `spec needs`, not another
+    fix. The loop's fixes are commits on the
     PR's branch, even for code an earlier PR of the stack added, with no
     review and no new PR in between; once the lane passes, one fix check
     reviews every commit the loop added. The lane needs nobody's leave: it
@@ -448,10 +461,12 @@ rules mechanically, so nobody has to remember them:
 - A claim on a `*:ready` issue with no comment, label change, or commit on
   `<kind>/<n>` for three days is released, with a comment.
 - A pull request from a `<kind>/<n>` branch fails its check unless its body
-  closes `#<n>` and closes nothing else. A branch that starts with a kind
-  prefix and is not exactly `<kind>/<n>` (or an ADR's `feature/<n>-adr...`)
-  fails it, and so does a PR that closes a task or a bug from any branch
-  but that issue's `<kind>/<n>`.
+  closes `#<n>` and closes nothing else, except that a `bug/<n>` PR may also
+  close other `bug:` issues (coding rule 3). A branch that starts with a
+  kind prefix and is not exactly `<kind>/<n>` (or an ADR's
+  `feature/<n>-adr...`) fails it, and so does a PR that closes a task or a
+  bug from any branch but that issue's `<kind>/<n>` (for a bug, any branch
+  but a `bug/<m>`).
 
 `bug:new` → `bug:ready` is the maintainer's call once they have read the
 triage report, except for a bug the fast track passes (rule 17). A task

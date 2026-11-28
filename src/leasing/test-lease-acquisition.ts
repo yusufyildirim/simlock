@@ -38,6 +38,7 @@ import { LeaseExpiryScheduler } from "./lease-expiry-scheduler.js";
 import { LeaseRequestBook } from "./lease-request-book.js";
 import { LeaseLifecycle } from "./lease-lifecycle.js";
 import { WaitQueue } from "./wait-queue.js";
+import { errorMessage } from "../shared/index.js";
 
 export const gibibyte = 1024 ** 3;
 export const request = {
@@ -63,6 +64,7 @@ function config(maxDevices = 1, maxRunning = 1): Pick<Config, "capacity" | "warm
     warmPool: {
       enabled: true,
       maxConcurrentBoots: 1,
+      refillDelayMs: 0,
       reserveRunning: { android: 0, ios: 0 },
       targets: [],
       quarantine: {
@@ -81,6 +83,7 @@ export async function createHarness(
     /** why: stands in for the baselines a request names, when a test scripts the versions. */
     readonly baselines?: Pick<BaselineService, "current">;
     readonly components?: Pick<ComponentInstaller, "install">;
+    readonly defaultImageTags?: Readonly<Partial<Record<Platform, string>>>;
     readonly defaultModes?: Readonly<Partial<Record<Platform, DeviceMode>>>;
     readonly drivers?: readonly Driver[];
     readonly freeDiskBytes?: number;
@@ -200,12 +203,21 @@ export async function createHarness(
     });
   coordinator = new LeaseAcquisitionCoordinator({
     baselines: options.baselines ?? { current: () => undefined },
-    catalog: options.catalogReader ?? catalog,
+    catalog:
+      options.catalogReader === undefined
+        ? catalog
+        : {
+            listCatalog: (platform) => options.catalogReader!.listCatalog(platform),
+            virtualDevices: (platform) => catalog.virtualDevices(platform),
+          },
     claims,
     components,
     decisions,
+    defaultImageTags: options.defaultImageTags ?? {},
     defaultModes: options.defaultModes ?? {},
+    servedModes: {},
     drivers: catalog,
+    endLease: async () => undefined,
     eventBus: bus,
     idGenerator,
     leases,
@@ -221,7 +233,7 @@ export async function createHarness(
       decisions,
       describeFailure: (error) => ({
         code: error instanceof NoCapacityError ? "NO_CAPACITY" : "INTERNAL",
-        message: error instanceof Error ? error.message : String(error),
+        message: errorMessage(error),
       }),
       store: registry,
     }),

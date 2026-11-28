@@ -39,11 +39,12 @@ Issue `<n>` is built on branch `<kind>/<n>`.
 2. `triage-bug` (or `deliver` on a `bug:new` issue) reproduces it as a
    failing test on `bug/<n>-repro` and posts one report comment (delivery
    rule 8). If it cannot reproduce, it moves the issue to `bug:needs-info`.
-3. **Fast track** (delivery rule 17), only under `deliver`: the report
-   ends with five yes/no facts (a defect, the fix was tried, nothing
-   public added or broken, no ADR or rule changed, one fix). All `yes`:
-   `fast-track.mjs` sets `bug:ready` and `fast-track`, and the same run
-   goes on to step 5. `deliver #<n> no-fast-track` skips this.
+3. **Fast track** (delivery rule 17): the report ends with five yes/no
+   facts (a defect, the fix was tried, nothing public added or broken, no
+   ADR or rule changed, one fix). All `yes`: `fast-track.mjs` sets
+   `bug:ready` and `fast-track`. Under `deliver` the same run goes on to
+   step 5; under `triage-bug` the hourly sweep takes it.
+   `deliver #<n> no-fast-track` skips this.
 4. Otherwise the label stays `bug:new` and you read the report. Agree: add
    `bug:ready`, which also accepts the shape the report proposes for a
    gap. Disagree: reply and run `triage-bug` again; the new report
@@ -179,13 +180,30 @@ One transition stays manual, one click: `bug:new` → `bug:ready`, after
 you read the triage report of a bug the fast track did not pass. Flipping a closed feature's
 ADRs to _Accepted_ (delivery rule 10) is yours too, unless delivery did it.
 
+## Your inbox
+
+`node .agents/scripts/inbox.mjs` lists everything that waits on you, each
+with the one action it needs: triage reports to read, blockers, PRs to
+review or merge, issues with no state label, work that needs a spec
+session, work `deliver` may start, and decisions delivery took that are
+still marked pending. `--save` records the list, and the next run marks
+what is new.
+
+Two scheduled tasks in T3 Code use it, so you do not have to ask. **Inbox**
+runs it every hour in one thread, labels reports that arrived with no
+label `bug:new` or `request:new`, and posts only when the list changed;
+reply there with the numbers to start, and it opens one thread per item.
+**Bug sweep** runs `deliver` every hour on the oldest unassigned
+`bug:ready` that carries `fast-track`, else on the oldest `bug:new` that
+has no triage report, one bug at a time.
+
 ## Watching the pipeline
 
 `node .agents/scripts/delivery-stats.mjs` prints one row per week for the
 last five: blocking findings per review raised and fixed, notes, PRs
 needing a second round, median hours to merge, rounds and tokens,
-handoffs. `--since <date>` lists PRs; `--calibration` prints the recent
-incorrect findings every reviewer reads. `delivery-counters.mjs --since
+handoffs. `--since <date>` lists PRs; `--calibration` prints the last four
+weeks' rejected findings, to read when a review's confirmation rate drops. `delivery-counters.mjs --since
 <date>` prints the per-PR counters the process review judges delivery
 changes by (CI lines sent to fix runs, stack syncs, empty builds, fix runs
 that changed nothing, tests per Tests line), and `instruction-reads.mjs`
@@ -193,8 +211,11 @@ how often each role opens each rule, brief and manual. Change one thing in
 the pipeline at a time and compare the rows before and after.
 
 Weekly routines keep the suite and the reviews in shape: `harden-tests`,
-`audit-tests`, `garden-comments`, `calibrate-reviews` and `refactor`
-([toolchain.md](agent-rules/toolchain.md) "Routines").
+`audit-tests`, `garden-comments` and `refactor`
+([toolchain.md](agent-rules/toolchain.md) "Routines"). `check-upstream`
+reads every `upstream` issue's `## Waiting on upstream` links each week
+and comments when they are fixed in a release; you move the issue back to
+the label it came from.
 
 ## `main` and releases
 
@@ -206,11 +227,13 @@ A release is cut by hand from the Release workflow
 `main`, choosing `feature` (the next 0.X), `patch` (the next 0.X.Y) or
 `auto` (`feature` when a commit since the last tag is a `feat` or a
 breaking change, else `patch`). There is no semantic versioning. The run
-checks that main's CI passed on the commit, builds the package on macOS so
-both iOS capture programs ship, pushes the release commit (`package.json`,
-`CHANGELOG.md`) and the tag `v0.X.Y`, publishes the same tarball to npm
-through trusted publishing with provenance, creates the GitHub release with
-the tarball attached, and deploys the website from the release commit.
+checks that main's CI passed on the commit, builds both packages (`simlock`
+and `@simlock/e2e`, one version) on macOS so both iOS capture programs ship,
+pushes the release commit (both `package.json` files, `CHANGELOG.md`) and the
+tag `v0.X.Y`, publishes the same tarballs to npm, `@simlock/e2e` first,
+through trusted publishing with provenance (a re-run skips a package whose
+version is already on npm), creates the GitHub release with both tarballs
+attached, and deploys the website from the release commit.
 `dry_run` stops after the build. The version and changelog arithmetic is
 `node scripts/release.mjs`, tested in `src/release-script.test.ts`. Agents
 cannot start the workflow (`gh workflow run` is denied in

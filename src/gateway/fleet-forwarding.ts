@@ -12,6 +12,7 @@ import type { Clock, Logger } from "../ports/index.js";
 import { isUplinkLost, liveClient, type FleetViews, type WorkerDirectory } from "./fleet-ports.js";
 import type { FleetLeaseEntry, FleetLeaseIndex } from "./lease-index.js";
 import type { FleetLeaseRecord } from "./queue.js";
+import { errorMessage } from "../shared/index.js";
 
 export interface FleetExecInput {
   readonly leaseId: string;
@@ -103,9 +104,24 @@ export class FleetForwarding {
   }
 
   async releaseAll(): Promise<readonly string[]> {
+    return this.#releaseEntries(this.options.leaseIndex.all());
+  }
+
+  /** why: the gateway matches its own index and releases each lease on its worker, never `lease.release-run` there: a worker sees the gateway as admin and would match every owner. */
+  async releaseRun(runId: string, ownerId: string | undefined): Promise<readonly string[]> {
+    return this.#releaseEntries(
+      this.options.leaseIndex
+        .all()
+        .filter(
+          (entry) => entry.runId === runId && (ownerId === undefined || entry.ownerId === ownerId),
+        ),
+    );
+  }
+
+  async #releaseEntries(entries: readonly FleetLeaseEntry[]): Promise<readonly string[]> {
     const released: string[] = [];
     let firstFailure: unknown;
-    for (const entry of this.options.leaseIndex.all()) {
+    for (const entry of entries) {
       try {
         await this.#forwardToWorker(entry.workerId, (client) =>
           client.releaseLease({ leaseId: entry.workerLeaseId }),
@@ -298,7 +314,7 @@ export class FleetForwarding {
       client.releaseLease({ leaseId: workerLeaseId }),
     ).catch((error: unknown) => {
       this.options.logger.warn("Failed to release a lease the gateway will not route", {
-        message: error instanceof Error ? error.message : String(error),
+        message: errorMessage(error),
         workerId,
         workerLeaseId,
       });

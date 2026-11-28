@@ -47,7 +47,9 @@ class MutableFreeDiskFilesystem extends MemoryFilesystem {
 
 function config(): ReaperTestConfig {
   return {
+    android: { virtualDevices: true },
     devices: { autoEnroll: false, deletedRetentionMs: 3_600_000 },
+    ios: { modes: ["slim", "full"], virtualDevices: true },
     diskPressure: { freeBytesThreshold: 10 * gibibyte },
     health: {
       enabled: true,
@@ -83,6 +85,7 @@ function config(): ReaperTestConfig {
     warmPool: {
       enabled: true,
       maxConcurrentBoots: 1,
+      refillDelayMs: 0,
       reserveRunning: { android: 0, ios: 0 },
       targets: [],
       quarantine: {

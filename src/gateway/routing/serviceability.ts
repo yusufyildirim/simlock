@@ -1,8 +1,3 @@
-/**
- * The fast-fail table of ADR 0009 §4: whether a request can be served at all, asked before any
- * stage runs. It is the one place that table lives (architecture rule 10); the coordinator asks
- * it and acts on the answer, and the stages never see a request this table has rejected.
- */
 import type { Platform } from "../../contract/index.js";
 import { type DeviceClass, noPhysicalMatch } from "../../core/index.js";
 import type { WorkerView } from "../worker-registry.js";
@@ -15,6 +10,7 @@ import {
   listsModel,
   matchRequest,
   physicalMatch,
+  servesMode,
   wantedClass,
   withBaseline,
 } from "./request-match.js";
@@ -25,6 +21,7 @@ import { takesRequests } from "./stages/takes-requests.js";
 export type RejectionCode =
   | "NO_CAPACITY"
   | "NO_DRIVER"
+  | "MODE_UNAVAILABLE"
   | "UNKNOWN_MODEL"
   | "RUNTIME_MISSING"
   | "CAPABILITY_MISSING"
@@ -33,8 +30,6 @@ export type RejectionCode =
   | "BASELINE_STALE"
   | "BAD_REQUEST";
 
-/** What a request the fleet cannot serve is told: the code and details a worker gives the same
- * request, and the `lease.rejected` reason the gateway records it under. */
 export interface Rejection {
   readonly kind: "reject";
   readonly code: RejectionCode;
@@ -50,7 +45,8 @@ export interface Rejection {
     | { readonly capabilities: readonly string[] }
     | { readonly name: string }
     | { readonly baseline: string; readonly field: string }
-    | { readonly baseline: string; readonly reason: string };
+    | { readonly baseline: string; readonly reason: string }
+    | { readonly platform: "ios"; readonly mode: "slim" | "full"; readonly served: readonly [] };
   readonly reason: "no-worker" | "unresolvable-spec";
 }
 
@@ -121,7 +117,9 @@ function assessFleet(request: RoutableRequest, views: readonly WorkerView[]): As
   const serving = assessServing(request, views);
   if (serving !== undefined) return serving;
   const requires = request.requires;
-  if (requires === undefined || requires.length === 0) return { kind: "route-or-wait" };
+  if (requires === undefined || requires.length === 0 || views.some(isUnread)) {
+    return { kind: "route-or-wait" };
+  }
   const capable = views.filter((worker) => hasCapabilities.check(worker, request) === undefined);
   if (assessTable(request, capable).kind === "route-or-wait") return { kind: "route-or-wait" };
   return {
@@ -144,7 +142,8 @@ function assessExcept(
   views: readonly WorkerView[],
 ): Rejection | undefined {
   const except = request.except;
-  if (except === undefined) return undefined;
+  // why: the subset below leaves out a worker with no catalog, which may keep the names; the request waits for its first read.
+  if (except === undefined || views.some(isUnread)) return undefined;
   const keeping = views.filter((worker) => keepsExcept.check(worker, request) === undefined);
   if (assessServing(request, keeping) === undefined) return undefined;
   if (
@@ -200,7 +199,14 @@ function assessLeading(
   views: readonly WorkerView[],
 ): Rejection | undefined {
   if (takersOf(request, views).length === 0) return noWorker();
+  return views.some(isUnread) ? undefined : assessKnown(request, views);
+}
 
+// why: rows 2 to 4: what no known worker could serve, whatever the capacity.
+function assessKnown(
+  request: RoutableRequest,
+  views: readonly WorkerView[],
+): Rejection | undefined {
   const known = views.filter(isKnown);
   const platform = request.platform;
   if (!known.some((worker) => hasPlatform(worker, request))) {
@@ -212,15 +218,10 @@ function assessLeading(
       reason: "unresolvable-spec",
     };
   }
-  if (request.physical === true) {
-    if (known.some((worker) => physicalMatch(worker, request, "enrolled"))) return undefined;
-    return {
-      ...noPhysicalMatch(request),
-      code: "UNKNOWN_MODEL",
-      kind: "reject",
-      reason: "unresolvable-spec",
-    };
-  }
+  const mode = assessMode(request, known);
+  if (mode !== undefined) return mode;
+  if (request.physical === true) return assessPhysical(request, known);
+  if (phonesOnlyEverywhere(known, request)) return phonesOnly(request);
   if (!known.some((worker) => listsModel(worker, request))) return unknownModel(request);
   if (!known.some((worker) => matchRequest(worker, request) !== undefined)) {
     const osVersion = request.osVersion ?? "default";
@@ -235,6 +236,20 @@ function assessLeading(
   return undefined;
 }
 
+// why: a physical request is served by any known worker with an enrolled device that fits, whatever the catalog lists.
+function assessPhysical(
+  request: RoutableRequest,
+  known: readonly WorkerView[],
+): Rejection | undefined {
+  if (known.some((worker) => physicalMatch(worker, request, "enrolled"))) return undefined;
+  return {
+    ...noPhysicalMatch(request),
+    code: "UNKNOWN_MODEL",
+    kind: "reject",
+    reason: "unresolvable-spec",
+  };
+}
+
 // why: `presence` plays no part in the table: a device last read not present makes the request wait, not fail.
 // why: the capacity row: a known worker could serve, but none taking requests can.
 function assessServing(
@@ -245,8 +260,15 @@ function assessServing(
   const fits =
     request.physical === true
       ? takers.some((worker) => physicalMatch(worker, request, "enrolled"))
-      : takers.some((worker) => matchRequest(worker, request) !== undefined);
-  return fits ? undefined : noWorker();
+      : takers.some(
+          (worker) => servesMode(worker, request) && matchRequest(worker, request) !== undefined,
+        );
+  return fits || views.some(isUnread) ? undefined : noWorker();
+}
+
+// why: ADR 0009 §4: a connected worker the gateway has not read yet (as after a gateway restart) may serve what no other can, so the request waits for its first catalog.
+function isUnread(worker: WorkerView): boolean {
+  return worker.connection === "connected" && !worker.drained && worker.catalog === undefined;
 }
 
 function isKnown(worker: WorkerView): boolean {
@@ -272,6 +294,51 @@ function unknownModel(request: RoutableRequest): Rejection {
     details: { model: request.model, platform },
     kind: "reject",
     message: `Unknown ${platform} model: ${request.model}`,
+    reason: "unresolvable-spec",
+  };
+}
+
+// why: ADR 0084 §3: a plain request is refused with the phones-only message only when every known worker that has the platform says `virtualDevices: false`.
+function phonesOnlyEverywhere(known: readonly WorkerView[], request: RoutableRequest): boolean {
+  return known
+    .filter((worker) => hasPlatform(worker, request))
+    .every((worker) => catalogOf(worker, request)?.virtualDevices === false);
+}
+
+// why: ADR 0084 §3 and the issue's I3 word the gateway's refusal for the fleet ("Every worker with <platform> …"), unlike the single worker's "This worker serves only…" in `VirtualDevicesOffError`.
+function phonesOnly(request: RoutableRequest): Rejection {
+  const { platform } = request;
+  return {
+    ...unknownModel(request),
+    message:
+      `Every worker with ${platform} serves only enrolled physical ${platform} devices ` +
+      `(${platform}.virtualDevices is false); ask for a physical device ` +
+      "(--physical, or physical: true)",
+  };
+}
+
+// why: ADR 0082 §4, I6: the row after `NO_DRIVER`: every known worker with the platform lists modes without the request's.
+function assessMode(request: RoutableRequest, known: readonly WorkerView[]): Rejection | undefined {
+  const withPlatform = known.filter((worker) => hasPlatform(worker, request));
+  if (withPlatform.some((worker) => servesMode(worker, request))) return undefined;
+  return modeUnavailable(request, withPlatform);
+}
+
+// why: ADR 0082 §4, I6: the mode is the request's own or, for a baseline, the first holder's; the message names the other mode as the way out.
+function modeUnavailable(request: RoutableRequest, withPlatform: readonly WorkerView[]): Rejection {
+  const [first] = withPlatform;
+  const mode = first === undefined ? undefined : withBaseline(first, request).mode;
+  if (mode === undefined) return noWorker();
+  const other = mode === "full" ? "slim" : "full";
+  const message =
+    request.baseline === undefined
+      ? `No worker serves ${mode} iOS simulators; ask for a ${other} one (--mode ${other}, or mode: "${other}")`
+      : `Baseline "${request.baseline}" is ${mode}, and no worker that holds it serves ${mode} iOS simulators`;
+  return {
+    code: "MODE_UNAVAILABLE",
+    details: { mode, platform: "ios", served: [] },
+    kind: "reject",
+    message,
     reason: "unresolvable-spec",
   };
 }

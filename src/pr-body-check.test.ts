@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
+
+import { fakeCommandEnv, writeFakeCommand } from "./test-support/fake-command.js";
 
 const SCRIPT = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -52,8 +54,9 @@ function fromGitHub(pull: object, options: GitHub = {}) {
     routes["issues/7/comments -f per_page=100"] = options.comments.map((body) => ({ body }));
   }
   writeFileSync(join(dir, "routes.json"), JSON.stringify(routes));
-  writeFileSync(
-    join(dir, "gh"),
+  writeFakeCommand(
+    dir,
+    "gh",
     `#!/usr/bin/env node
 const routes = JSON.parse(require("node:fs").readFileSync(${JSON.stringify(join(dir, "routes.json"))}, "utf8"));
 const args = process.argv.slice(2);
@@ -69,10 +72,9 @@ if (routes[key] === null) {
 process.stdout.write(JSON.stringify(routes[key]));
 `,
   );
-  chmodSync(join(dir, "gh"), 0o755);
   const env = {
     ...process.env,
-    PATH: `${dir}:${process.env.PATH}`,
+    ...fakeCommandEnv(dir),
     GH_REPO: "o/r",
     GITHUB_ACTIONS: "",
   };
@@ -140,7 +142,9 @@ const valid = [
   "",
 ].join("\n");
 
-describe("pr-body-check.mjs", { timeout: 20_000 }, () => {
+// why: a case starts the script and git many times; its longest takes 10 s alone on a Windows PC
+// and more than 20 s under a full run there, where it is 1 s elsewhere.
+describe("pr-body-check.mjs", { timeout: 60_000 }, () => {
   it("refuses incomplete assessment even with zero findings and allows a completed assessment", () => {
     const body = valid.replace("Assessment: complete", "Assessment: incomplete — budget exhausted");
     expect(check(body).status).toBe(1);
@@ -283,6 +287,42 @@ describe("pr-body-check.mjs", { timeout: 20_000 }, () => {
     const notes = "## Review notes\n\n- spec: x\n\n*Written by an agent.*";
     expect(task(ledger(`Round 1: ${older}`), notes, notes).lines).toEqual([
       expect.stringContaining("more than one comment is headed `## Review notes`"),
+    ]);
+  });
+
+  it("reads a fix-check's trigger, and warns over three checks and over one extension", () => {
+    const { dir, older } = scratchRepo();
+    const task = (rounds: string) =>
+      fromGitHub(
+        { body: valid, head: { ref: "task/7", sha: older } },
+        {
+          comments: [`## Review ledger\n\n${rounds}\n\`\`\`json\n{"findings": []}\n\`\`\``],
+          routes: LONE_ISSUE,
+          cwd: dir,
+        },
+      );
+    const capped = `Round 1: ${older}\nRound 2: ${older}\nRound fix-check: ${older} review`;
+
+    expect(task(capped)).toEqual({ status: 0, lines: [] });
+    expect(task(`Round 1: ${older}\nRound fix-check: ${older} review\nextension: 1`).lines).toEqual(
+      [],
+    );
+    expect(task(`${capped}\nRound fix-check: ${older} review\nextension: 1`)).toEqual({
+      status: 0,
+      lines: ["pr-body: warning: the ledger has 4 checks: 1 1, 2 1, review 2"],
+    });
+    expect(
+      task(`${capped}\nRound fix-check: ${older} ci\nRound fix-check: ${older}`).lines,
+    ).toEqual(["pr-body: warning: the ledger has 5 checks: 1 1, 2 1, review 1, ci 1, fix-check 1"]);
+    expect(task(`Round 1: ${older}\nextension: 2`)).toEqual({
+      status: 0,
+      lines: [expect.stringContaining("the ledger has 2 review fix-checks past the cap")],
+    });
+    expect(task(`Round fix-check: ${older} lint`).lines).toEqual([
+      expect.stringContaining("a fix-check's with its trigger"),
+    ]);
+    expect(task(`Round 1: ${older} ci`).lines).toEqual([
+      expect.stringContaining('is not "Round <1|2|fix-check>: <full sha>"'),
     ]);
   });
 
@@ -458,14 +498,11 @@ describe("pr-body-check.mjs", { timeout: 20_000 }, () => {
       }).trim();
     git("init", "-q");
     mkdirSync(join(repo, "src"));
-    mkdirSync(join(repo, ".agents", "briefs"), { recursive: true });
     writeFileSync(join(repo, "src", "a.ts"), "export const a = 1;\n");
-    writeFileSync(join(repo, ".agents", "briefs", "calibration.md"), "x\n");
     git("add", ".");
     git("commit", "-qm", "base");
     const base = git("rev-parse", "HEAD");
     writeFileSync(join(repo, "src", "a.ts"), "export const a = 2;\n");
-    writeFileSync(join(repo, ".agents", "briefs", "calibration.md"), "y\n");
     git("commit", "-qam", "change");
     const head = git("rev-parse", "HEAD");
     const routine = (branch: string) => {
@@ -493,9 +530,6 @@ describe("pr-body-check.mjs", { timeout: 20_000 }, () => {
     ]);
     expect(routine("chore/audit-tests-2026-10-25")).toContainEqual(
       expect.stringContaining("must be tests-only"),
-    );
-    expect(routine("chore/calibrate-reviews-2026-10-25")).toContainEqual(
-      expect.stringContaining("it also changes src/a.ts"),
     );
   });
 

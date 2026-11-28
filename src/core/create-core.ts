@@ -1,9 +1,10 @@
 import type { EventBus } from "../bus/index.js";
-import type { Clock, Logger, SystemStats } from "../ports/index.js";
+import type { Clock, Filesystem, Logger, SystemStats } from "../ports/index.js";
 import type { StateDatabase } from "../state/index.js";
 import {
   buildCapacityFigures,
   CapacityCoordinator,
+  servingOnly,
   capacityDevices,
   CapacityObserver,
   createCapacityStrategy,
@@ -43,16 +44,19 @@ import { StartupConverger } from "./startup-converger.js";
 import { stableError } from "./stable-error.js";
 import { readStartup, type StartupRead } from "./startup-read.js";
 import { BaselineService } from "./baselines.js";
+import { createSeedSettler, type SeedSettler } from "./seed-settle/index.js";
 import { WarmPool } from "./warm-pool/index.js";
+import { errorMessage } from "../shared/index.js";
 
-export type CoreConfig = DoctorConfig & Pick<Config, "capacity" | "devices" | "health" | "idle">;
+export type CoreConfig = DoctorConfig &
+  Pick<Config, "capacity" | "devices" | "diskPressure" | "health" | "idle">;
 
 interface CoreOptions {
   readonly clock: Clock;
   /** why: the worker's memory pressure step; absent when host load is off, so a reader sees no step. */
   readonly memoryPressure?: MemoryPressureReader;
   /**
-   * The daemon's one `ComponentInstaller`, built and closed by the composition root. Warm-pool
+   * why: The daemon's one `ComponentInstaller`, built and closed by the composition root. Warm-pool
    * provisioning and startup convergence never install through it (safety rule 4); every device
    * provisioned is claimed through it, so none is created on a component being removed (ADR 0010
    * §8).
@@ -60,24 +64,27 @@ interface CoreOptions {
   readonly components: Pick<ComponentInstaller, "claimProvision" | "install">;
   readonly config: CoreConfig;
   /**
-   * The one decision gate every registry write runs inside. Passed in rather than built here
+   * why: The one decision gate every registry write runs inside. Passed in rather than built here
    * because `components` writes the registry too and must share it.
    */
   readonly decisions: SerializedDecision;
   readonly drivers: readonly Driver[];
-  /** Drivers that refused to start, reported by `doctor` on every run. */
   readonly driverRejections?: readonly DriverRejection[] | undefined;
   readonly eventBus: EventBus;
+  /** why: the seed settler reads free disk, as the reaper does (ADR 0090 §2). */
+  readonly filesystem: Pick<Filesystem, "diskFree">;
+  /** why: the path the reaper reads free disk at, so both read the same disk. */
+  readonly diskPath?: string | undefined;
   /**
-   * Where work core finishes off its callers' paths reports its failures. A backgrounded
+   * why: Where work core finishes off its callers' paths reports its failures. A backgrounded
    * reclaim has no caller left to reject to, so without this its only trace is the device's own
    * registry state.
    */
   readonly logger?: Logger | undefined;
-  /** ADR 0015 §4: the model names to try for each class, per platform, operator's list first. */
   readonly modelPreferences?: ModelPreferences | undefined;
-  readonly optionalModules?: (() => readonly OptionalModuleFinding[]) | undefined;
-  /** The checks `doctor` runs per platform this host could run. None if omitted. */
+  readonly optionalModules?:
+    | (() => readonly OptionalModuleFinding[] | Promise<readonly OptionalModuleFinding[]>)
+    | undefined;
   readonly prerequisiteChecks?: readonly PrerequisiteCheck[] | undefined;
   readonly serviceCheck?: ServiceCheck | undefined;
   readonly registry: Registry;
@@ -133,21 +140,21 @@ export interface Core {
   readonly enrollment: PhysicalEnrollment;
   readonly autoEnrollment: PhysicalAutoEnrollment;
   readonly nuke: NukeService;
+  /** why: ADR 0090: the daemon stops it before the drivers are disposed, and the operator's `seed` command settles through it. */
+  readonly seedSettler: SeedSettler;
   readonly provisioner: DeviceProvisioner;
   readonly quarantine: QuarantineCoordinator;
   readonly reclaim: ReclaimCoordinator;
   readonly registry: Registry;
-  /** Supplies the ports leasing implements. Call it once, before any request is admitted. */
   connect(ports: CorePorts): void;
   readStartup(): Promise<StartupRead>;
   converge(read: StartupRead): Promise<void>;
   /**
-   * Runs a warm pool pass now. Leasing calls it once a backgrounded reclaim has given up its
+   * why: Runs a warm pool pass now. Leasing calls it once a backgrounded reclaim has given up its
    * claim: `device.reclaimed` fires while that claim is still held, so the pass it triggers sees
    * the device as busy, and this is the first moment the pool can act on it.
    */
   passWarmPool(): Promise<void>;
-  /** The devices the idle shutdown timer leaves alone: those a warm target keeps. */
   targetedDevices(): Promise<ReadonlySet<string>>;
   settle(): Promise<void>;
   drain(): Promise<void>;
@@ -188,13 +195,18 @@ export function createCore(options: CoreOptions): Core {
     leases: {
       beginMaintenance: () => port("leaseMaintenance").leases.beginMaintenance(),
       endMaintenance: () => port("leaseMaintenance").leases.endMaintenance(),
-      releaseAllDuringMaintenance: (reason: "killed") =>
-        port("leaseMaintenance").leases.releaseAllDuringMaintenance(reason),
+      releaseAllDuringMaintenance: (reason: "killed", platform?: Platform) =>
+        port("leaseMaintenance").leases.releaseAllDuringMaintenance(reason, platform),
     },
   };
 
   const capacity = new CapacityCoordinator(
-    createCapacityStrategy(options.config.capacity, options.systemStats),
+    servingOnly(
+      createCapacityStrategy(options.config.capacity, options.systemStats),
+      (platform) =>
+        options.drivers.some((driver) => driver.platform === platform) ||
+        (options.driverRejections ?? []).some((rejection) => rejection.platform === platform),
+    ),
     () => capacityObserver.changed(),
     memoryPressure,
   );
@@ -218,6 +230,10 @@ export function createCore(options: CoreOptions): Core {
   const drivers = new DriverCatalog(options.drivers, {
     logger: options.logger,
     preferences: options.modelPreferences,
+    virtualDevices: {
+      android: options.config.android.virtualDevices,
+      ios: options.config.ios.virtualDevices,
+    },
   });
   const deviceLifecycle = new ManagedDeviceLifecycle(
     drivers,
@@ -259,6 +275,7 @@ export function createCore(options: CoreOptions): Core {
     eventBus: options.eventBus,
     leaseSave: () => port("leaseSave"),
     lifecycle: deviceLifecycle,
+    logger: options.logger,
     reclaim,
     registry,
     state: options.state,
@@ -280,15 +297,13 @@ export function createCore(options: CoreOptions): Core {
   options.eventBus.subscribe("component.removed", () => {
     baselines.checkStale().catch((error: unknown) => {
       options.logger?.warn(
-        `could not check baselines after a component was removed: ${error instanceof Error ? error.message : String(error)}`,
+        `could not check baselines after a component was removed: ${errorMessage(error)}`,
       );
     });
   });
   const dropReplacedBaselines = (): Promise<void> =>
     baselines.dropReplaced().catch((error: unknown) => {
-      options.logger?.warn(
-        `could not drop a replaced baseline version: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      options.logger?.warn(`could not drop a replaced baseline version: ${errorMessage(error)}`);
     });
   // why: the last device of a replaced version leaving, by any path, is what lets its source go.
   options.eventBus.subscribe("device.deleted", () => {
@@ -335,6 +350,7 @@ export function createCore(options: CoreOptions): Core {
     decisions,
     eventBus: options.eventBus,
     hasDriver: (platform) => drivers.select(platform).length > 0,
+    servedModes: options.config.ios.modes,
     idle: options.config.idle,
     lifecycle: deviceLifecycle,
     ...(options.logger === undefined ? {} : { logger: options.logger }),
@@ -342,6 +358,20 @@ export function createCore(options: CoreOptions): Core {
     provisioner,
     registry,
     state: options.state,
+  });
+  const seedSettler = createSeedSettler({
+    capacity,
+    clock: options.clock,
+    components: options.components,
+    decisions,
+    diskPressure: options.config.diskPressure,
+    drivers: options.drivers,
+    eventBus: options.eventBus,
+    filesystem: options.filesystem,
+    ...(options.diskPath === undefined ? {} : { diskPath: options.diskPath }),
+    ...(options.logger === undefined ? {} : { logger: options.logger }),
+    memoryPressure,
+    registry,
   });
   const nuke = new NukeService({
     acquisition: {
@@ -356,17 +386,18 @@ export function createCore(options: CoreOptions): Core {
       },
       endMaintenance: async () => leaseMaintenance.acquisition.endMaintenance(),
     },
-    baselines: { removeAll: () => baselines.removeAll() },
+    baselines: { removeAll: (platform) => baselines.removeAll(platform) },
     devices: deviceLifecycle,
     drivers: options.drivers,
     leases: leaseMaintenance.leases,
     ...(options.logger === undefined ? {} : { logger: options.logger }),
     registry,
-    warmPool: { forget: () => warmPool.forget() },
+    seedSettler,
+    warmPool: { forget: (platform) => warmPool.forget(platform) },
   });
   const doctor = new Doctor({
     baselines,
-    // Without this, a backgrounded reclaim -- which holds its device in `reclaiming` for a full
+    // why: Without this, a backgrounded reclaim -- which holds its device in `reclaiming` for a full
     // erase, and is now how every release purges -- reads as a stalled transition.
     claims,
     clock: options.clock,
@@ -390,6 +421,29 @@ export function createCore(options: CoreOptions): Core {
   const startup = new StartupConverger({
     claims,
     decisions,
+    idleDeletion: {
+      // why: a failed shutdown or delete must not stop the daemon from starting: the device stays in the state it reached and the next start tries again (ADR 0084 §2).
+      deleteIdle: async (device) => {
+        try {
+          const stopped =
+            device.state === "ready"
+              ? await deviceLifecycle.shutdown(device, "virtual-devices-off", "cleanup")
+              : device;
+          if (stopped !== undefined) {
+            await deviceLifecycle.destroy(stopped, "virtual-devices-off", "cleanup");
+          }
+        } catch (error: unknown) {
+          options.logger?.warn("Could not delete an idle device at start", {
+            deviceId: device.id,
+            error: stableError(error),
+            platform: device.spec.platform,
+          });
+        }
+      },
+      platforms: (["ios", "android"] as const).filter(
+        (platform) => !drivers.virtualDevices(platform),
+      ),
+    },
     interruptedReclaimRecovery: {
       recoverInterruptedReclaim: async (device) => {
         await reclaim.recoverInterrupted(device.id);
@@ -398,7 +452,7 @@ export function createCore(options: CoreOptions): Core {
     quarantineRestore: { restore: (include) => quarantine.restore(include) },
     registry,
     spentDeviceDeletion: {
-      // A failed delete must not stop the daemon from starting: the device stays `shutdown`
+      // why: A failed delete must not stop the daemon from starting: the device stays `shutdown`
       // and ungrantable, and the next start (or the idle delete rule) tries again.
       deleteSpent: async (device) => {
         try {
@@ -406,7 +460,7 @@ export function createCore(options: CoreOptions): Core {
         } catch (error: unknown) {
           options.logger?.error("startup delete of a spent device failed", {
             deviceId: device.id,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessage(error),
           });
         }
       },
@@ -432,6 +486,7 @@ export function createCore(options: CoreOptions): Core {
     autoEnrollment,
     nuke,
     provisioner,
+    seedSettler,
     quarantine,
     reclaim,
     registry,
@@ -444,7 +499,13 @@ export function createCore(options: CoreOptions): Core {
       await startup.converge(read);
       await dropReplacedBaselines();
       await listStartupSources(options.drivers, options.logger);
+      try {
+        await baselines.checkStale();
+      } catch (error: unknown) {
+        options.logger?.warn(`could not check baselines at startup: ${errorMessage(error)}`);
+      }
       warmPool.start();
+      seedSettler.start();
       capacityObserver.start();
     },
     async passWarmPool() {
@@ -468,7 +529,7 @@ export function createCore(options: CoreOptions): Core {
           } catch (error: unknown) {
             options.logger?.error("shutdown of an idle device at daemon stop failed", {
               deviceId: device.id,
-              error: error instanceof Error ? error.message : String(error),
+              error: errorMessage(error),
             });
           }
         }),

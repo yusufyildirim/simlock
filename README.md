@@ -8,7 +8,7 @@ Simlock leases iOS and Apple TV simulators, Android and Android TV emulators, an
 coding agents that run in parallel. An agent asks for a device and gets one back, booted and
 checked, that no other agent touches until it is released. Simlock creates devices when none is
 free, queues requests when the machine is full, and cleans up devices nobody uses. Start on one Mac;
-put more Macs and Linux machines behind a gateway when one is not enough.
+put more Macs, Linux and Windows machines behind a gateway when one is not enough.
 
 ```sh
 npm i -g simlock
@@ -18,16 +18,16 @@ simlock lease --platform ios --device "iPhone 16"
 
 ## Documentation
 
-Everything is on the website: **https://callstackincubator.github.io/simlock/docs/introduction**
+Everything is on the website: **https://incubator.callstack.com/simlock/docs/introduction**
 
-- [Getting started](https://callstackincubator.github.io/simlock/docs/getting-started): install,
+- [Getting started](https://incubator.callstack.com/simlock/docs/getting-started/macos): install,
   lease a first device, connect your agent
-- [Using devices](https://callstackincubator.github.io/simlock/docs/using-devices/lease-lifecycle):
+- [Using devices](https://incubator.callstack.com/simlock/docs/using-devices/lease-a-specific-device):
   for agents and the people who set them up
-- [Worker](https://callstackincubator.github.io/simlock/docs/worker/running-the-daemon): run the
+- [Worker](https://incubator.callstack.com/simlock/docs/worker/daemon): run the
   machine that owns the devices
-- [Gateway](https://callstackincubator.github.io/simlock/docs/gateway): one URL for a fleet
-- [Reference](https://callstackincubator.github.io/simlock/docs/reference/cli): every command,
+- [Gateway](https://incubator.callstack.com/simlock/docs/gateway/setup): one URL for a fleet
+- [Reference](https://incubator.callstack.com/simlock/docs/reference/cli): every command,
   configuration key, event and error
 
 ## Made with ❤️ at Callstack

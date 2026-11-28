@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { deviceClassSchema } from "./device-schemas.js";
+import { deviceClassSchema, imageTagSchema } from "./device-schemas.js";
 import { deviceModeSchema, leaseIdentitySchema } from "./schema-parts.js";
 import { capabilityNameSchema } from "./status-schemas.js";
 
@@ -50,6 +50,7 @@ const proxyAuthSchema = z.object({
   issuer: z.string(),
   audience: z.string(),
   signOutUrl: z.string().optional(),
+  signInUrl: z.string().max(2048).optional(),
 });
 
 const memoryPressureRuleSchema = z.object({
@@ -63,6 +64,8 @@ export const configSchema = z.object({
     capabilityNameSchema,
     z.object({ enabled: z.boolean() }).catchall(z.unknown()),
   ),
+  // why: optional, so a gateway still parses an older worker's `config.get` answer, which has no tags.
+  tags: z.array(capabilityNameSchema).optional(),
   capacity: capacityConfigSchema,
   downloads: z.object({
     policy: z.enum(["never", "on-request", "always"]),
@@ -80,6 +83,7 @@ export const configSchema = z.object({
     baselineLearnAfter: z.number().optional(),
     reserveRunning: z.object({ ios: z.number(), android: z.number() }),
     maxConcurrentBoots: z.number(),
+    refillDelayMs: z.number(),
     targets: z.array(
       z.object({
         platform: z.enum(["ios", "android"]),
@@ -150,9 +154,16 @@ export const configSchema = z.object({
   }),
   // why: a platform's section also holds its driver's own keys, which no client reads: they are carried as the worker's loader validated them, the way a module's `capabilities` section is, so a new driver key changes no wire shape.
   ios: z
-    .object({ defaultMode: deviceModeSchema, defaultModels: defaultModelsSchema })
+    .object({
+      defaultMode: deviceModeSchema,
+      defaultModels: defaultModelsSchema,
+      // why: optional, since a worker from before ADR 0082 sends none and serves both.
+      modes: z.array(deviceModeSchema).min(1).max(2).optional(),
+    })
     .catchall(z.unknown()),
-  android: z.object({ defaultModels: defaultModelsSchema }).catchall(z.unknown()),
+  android: z
+    .object({ defaultImageTag: imageTagSchema.optional(), defaultModels: defaultModelsSchema })
+    .catchall(z.unknown()),
   gateway: z.object({
     url: z.string().optional(),
     token: z.string().optional(),

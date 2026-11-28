@@ -12,7 +12,6 @@ import {
   ScriptedProcessRunner,
 } from "./index.js";
 
-/** Signal-0 liveness probe: asks the kernel whether the pid exists without signalling it. */
 function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -29,6 +28,9 @@ async function waitUntil(condition: () => boolean, timeoutMs = 5_000): Promise<v
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+// why: `run` takes a deadline on every call; one these children never reach.
+const longDeadline = { timeoutMs: 30_000 };
 
 describe("ScriptedProcessRunner", () => {
   it("returns the scripted result for a matching invocation", async () => {
@@ -121,14 +123,14 @@ describe("ScriptedProcessRunner: spawnStreaming", () => {
       },
     });
 
-    // The chunks are delivered one at a time, each awaited before the next -- so they land by
+    // why: The chunks are delivered one at a time, each awaited before the next -- so they land by
     // the time the command reports its exit, which is the ordering every consumer relies on.
     await expect(handle.wait()).resolves.toEqual({ code: 4, signal: null });
     expect(seen).toEqual(["stdout:out-1", "stderr:err-1", "stdout:out-2"]);
   });
 
   it("waits for a slow consumer before delivering the next chunk", async () => {
-    // The scripted counterpart of pausing a real child's readable: a delivery that has not
+    // why: The scripted counterpart of pausing a real child's readable: a delivery that has not
     // resolved is a consumer that cannot take more yet, and nothing may run ahead of it.
     const runner = new ScriptedProcessRunner([
       {
@@ -197,7 +199,7 @@ describe("ScriptedProcessRunner: spawnStreaming", () => {
 
 describe("NodeProcessRunner: spawnStreaming", () => {
   it("stops reading the child while a delivery is pending, and resumes once it resolves", async () => {
-    // ADR 0005 §19e end to end: "never buffered" only holds if the slow end can push back, so
+    // why: ADR 0005 §19e end to end: "never buffered" only holds if the slow end can push back, so
     // a delivery that has not resolved pauses the child's stream. The child below writes far
     // more than a pipe buffer holds, so if this leaked the whole thing would arrive anyway.
     const runner = new NodeProcessRunner();
@@ -222,7 +224,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
       },
     );
 
-    // Long enough for an unpaused stream to have delivered the rest several times over.
+    // why: Long enough for an unpaused stream to have delivered the rest several times over.
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(seen).toHaveLength(1);
 
@@ -294,7 +296,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
   });
 
   it("does not settle wait() while a chunk's delivery is still pending past the exit grace window, even though a real pipe already delivered what the child wrote after it", async () => {
-    // The defect this guards: a paused readable never emits `close`, so the exit-to-close
+    // why: The defect this guards: a paused readable never emits `close`, so the exit-to-close
     // grace window used to treat "quiet because we paused it" the same as "quiet because the
     // child is gone" and settled `wait()` while a chunk still sat undelivered. Round 4's test-
     // title finding: the second chunk here ("before-exit-B") is *not* what proves the guard --
@@ -329,8 +331,6 @@ describe("NodeProcessRunner: spawnStreaming", () => {
     // (100ms here) the old code settled on, while the first chunk's delivery is deliberately still
     // unresolved.
     await new Promise((resolve) => setTimeout(resolve, 400));
-    // Both chunks already arrived -- the paused stream drained at EOF -- and `wait()` still
-    // has not settled, since the first delivery is what it is actually waiting on.
     expect(seen.join("")).toBe("before-exit-Abefore-exit-B");
     let settledEarly = false;
     void handle.wait().then(() => {
@@ -350,7 +350,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
   }, 10_000);
 
   it("rejects wait() instead of silently truncating when a chunk's delivery never resolves after exit", async () => {
-    // The deferral this handle allows for an outstanding delivery is not unbounded -- but
+    // why: The deferral this handle allows for an outstanding delivery is not unbounded -- but
     // reaching that bound with a delivery still stuck must not look like a clean exit. A
     // caller that got `{ exitCode: 0 }` here would have no way to know the command's output
     // was incomplete; a rejection is the visible failure ADR 0005 §19e's "streamed, never
@@ -365,7 +365,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
         onChunk: (_stream, chunk) => {
           seen.push(chunk);
           return new Promise<void>(() => {
-            // Never resolves: models a consumer (an SSE write, a socket write) whose
+            // why: Never resolves: models a consumer (an SSE write, a socket write) whose
             // backpressure never clears.
           });
         },
@@ -422,14 +422,10 @@ describe("NodeProcessRunner: spawnStreaming", () => {
   }, 6_000);
 
   it("does not crash the process when onChunk throws synchronously -- treated as a failed delivery instead", async () => {
-    // `onChunk` is typed `void | Promise<void>`, but nothing stops a transport's own
-    // implementation from throwing synchronously. Called bare inside a `data` listener (round
-    // 4 hardening), that throw becomes an uncaughtException that takes the whole daemon down
-    // over one bad chunk -- latent today because both real callers (`daemon/server.ts`,
-    // `http/app.ts`) happen to be `async`, but nothing enforces that. A `process.on
-    // ("uncaughtException", ...)` listener is the only way to observe the pre-fix crash from
-    // inside a test without actually taking this process down, so this registers one, asserts
-    // it never fires, and removes it again in `finally` regardless of outcome.
+    // why: nothing stops a transport's `onChunk` from throwing synchronously, and inside a `data`
+    // listener that is an uncaughtException that takes the daemon down; a `process.on
+    // ("uncaughtException", ...)` listener is the only way to see it without taking this process
+    // down, so it is registered here and removed in `finally` whatever the outcome.
     const uncaught: unknown[] = [];
     const onUncaughtException = (error: unknown): void => {
       uncaught.push(error);
@@ -458,7 +454,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
   }, 10_000);
 
   it("writes `input` to the child's stdin and then closes it", async () => {
-    // ADR 0005 §19c's one-shot stdin: the child sees the string and then EOF, which is what
+    // why: ADR 0005 §19c's one-shot stdin: the child sees the string and then EOF, which is what
     // lets a line-oriented command that reads stdin finish at all.
     const runner = new NodeProcessRunner();
     let stdout = "";
@@ -492,7 +488,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
   });
 
   it("does not signal a process group once the child has already exited (round 4 hardening)", async () => {
-    // `killProcessTree` calls `process.kill(-pid, signal)` directly, bypassing
+    // why: `killProcessTree` calls `process.kill(-pid, signal)` directly, bypassing
     // `ChildProcess.kill`'s own "already exited" guard. `wait()` can be deferred up to
     // `EXIT_TO_CLOSE_MAX_DEFERRAL_MS` past the real `exit` event (a chatty grandchild, a
     // stalled delivery), and Node frees a reaped pid for the kernel to recycle once it has
@@ -517,8 +513,65 @@ describe("NodeProcessRunner: spawnStreaming", () => {
     }
   });
 
+  // why: off Windows a `killChildren` kill signals the child's pid alone (process-tree-kill.ts:112),
+  // so a child that answers SIGTERM with its own exit code keeps reporting it.
+  it.skipIf(process.platform === "win32")(
+    "reports the exit code of a killChildren child that exits on SIGTERM",
+    async () => {
+      const handle = new NodeProcessRunner().spawn(
+        process.execPath,
+        [
+          "-e",
+          "process.on('SIGTERM', () => process.exit(7)); console.log('ready'); setInterval(() => {}, 1_000)",
+        ],
+        { killChildren: true },
+      );
+      for await (const line of handle.stdout) if (line === "ready") break;
+
+      handle.kill("SIGTERM");
+
+      await expect(handle.wait()).resolves.toMatchObject({ code: 7 });
+    },
+  );
+
+  // why: off Windows the `emulator` launcher execs qemu, so the spawned pid is qemu, and the
+  // first emulator's qemu starts the host's one `netsimd` as its own child, in its process group.
+  // Every emulator's network goes through that `netsimd`, so killing one emulator must not end it.
+  it.skipIf(process.platform === "win32")(
+    "ends a child spawned with killChildren and leaves the process it started running",
+    async () => {
+      const handle = new NodeProcessRunner().spawn(
+        process.execPath,
+        [
+          "-e",
+          "const { spawn } = require('node:child_process');" +
+            "const shared = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });" +
+            "console.log(String(shared.pid));" +
+            "setInterval(() => {}, 1000);",
+        ],
+        { killChildren: true },
+      );
+      let sharedPid: number | undefined;
+      try {
+        for await (const line of handle.stdout) {
+          sharedPid = Number(line);
+          break;
+        }
+        expect(Number.isInteger(sharedPid)).toBe(true);
+
+        handle.kill("SIGKILL");
+
+        await expect(handle.wait()).resolves.toMatchObject({ code: null });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        expect(isAlive(sharedPid ?? 0)).toBe(true);
+      } finally {
+        if (sharedPid !== undefined && isAlive(sharedPid)) process.kill(sharedPid, "SIGKILL");
+      }
+    },
+  );
+
   it("kills the grandchildren too, because the signal goes to the process group", async () => {
-    // The reason `kill` signals `-pid` rather than the child: a tool that forks (an
+    // why: The reason `kill` signals `-pid` rather than the child: a tool that forks (an
     // `adb`/`emulator` wrapper script, `simctl spawn`) leaves the work in a *grandchild*, and a
     // timeout that reaped only the direct child would leave that running with nothing left to
     // reap it. Verified against a real grandchild rather than asserted from the code: with the
@@ -530,7 +583,7 @@ describe("NodeProcessRunner: spawnStreaming", () => {
       process.execPath,
       [
         "-e",
-        // The parent prints the grandchild's pid, then both sit still. `detached` on the
+        // why: The parent prints the grandchild's pid, then both sit still. `detached` on the
         // grandchild puts it in this group but out of the parent's own reach, which is the
         // case that matters.
         "const { spawn } = require('node:child_process');" +
@@ -570,10 +623,14 @@ describe("NodeProcessRunner", () => {
     const runner = new NodeProcessRunner();
 
     await expect(
-      runner.run(process.execPath, [
-        "-e",
-        "process.stdout.write('standard out'); process.stderr.write('standard error'); process.exit(7)",
-      ]),
+      runner.run(
+        process.execPath,
+        [
+          "-e",
+          "process.stdout.write('standard out'); process.stderr.write('standard error'); process.exit(7)",
+        ],
+        longDeadline,
+      ),
     ).resolves.toEqual({
       code: 7,
       stderr: "standard error",
@@ -639,7 +696,7 @@ describe("NodeProcessRunner", () => {
   });
 
   it("reports a spawn that never produced a process instead of crashing the daemon", async () => {
-    // Node reports a failed spawn by emitting `error` asynchronously, and an `error` with no
+    // why: Node reports a failed spawn by emitting `error` asynchronously, and an `error` with no
     // listener ends the process outright -- no catch can help. So the listener is attached
     // before anything throws, and the failure comes back as something a caller can handle:
     // an `adb` that is not executable, `ETXTBSY` mid-update, or `EAGAIN` under the memory
@@ -650,9 +707,9 @@ describe("NodeProcessRunner", () => {
       ProcessSpawnError,
     );
 
-    // Past the tick the `error` event would arrive on: still here, still able to assert.
+    // why: Past the tick the `error` event would arrive on: still here, still able to assert.
     await new Promise((resolve) => setImmediate(resolve));
-    await expect(runner.run("/nonexistent/simlock-adb", [])).rejects.toBeInstanceOf(
+    await expect(runner.run("/nonexistent/simlock-adb", [], longDeadline)).rejects.toBeInstanceOf(
       ProcessSpawnError,
     );
   });
@@ -667,19 +724,22 @@ describe("NodeProcessRunner", () => {
 
     const outcomes = {
       aborted: await runner.run(process.execPath, ["-e", lingers], {
+        ...longDeadline,
         signal: controller.signal,
       }),
-      answer: await runner.run(process.execPath, ["-e", echo], { input: '{"a":1}\n' }),
-      exit1: await runner.run(process.execPath, ["-e", "process.exit(1)"], { input: "{}\n" }),
-      killedFromOutside: await runner.run(process.execPath, [
-        "-e",
-        "process.kill(process.pid, 'SIGKILL')",
-      ]),
+      answer: await runner.run(process.execPath, ["-e", echo], {
+        ...longDeadline,
+        input: '{"a":1}\n',
+      }),
+      exit1: await runner.run(process.execPath, ["-e", "process.exit(1)"], {
+        ...longDeadline,
+        input: "{}\n",
+      }),
       timeout: await runner.run(process.execPath, ["-e", lingers], { timeoutMs: 100 }),
       tooMuchOutput: await runner.run(
         process.execPath,
         ["-e", `process.stdout.write('x'.repeat(70_000)); ${lingers}`],
-        { maxStdoutBytes: 65_536 },
+        { ...longDeadline, maxStdoutBytes: 65_536 },
       ),
     };
 
@@ -689,21 +749,36 @@ describe("NodeProcessRunner", () => {
     expect(outcomes.timeout).toMatchObject({ code: null, endedBy: "timeout" });
     expect(outcomes.tooMuchOutput).toMatchObject({ code: null, endedBy: "output-limit" });
     expect(outcomes.aborted).toMatchObject({ code: null, endedBy: "aborted" });
-    expect(outcomes.killedFromOutside).toMatchObject({ code: null, signal: "SIGKILL" });
-    expect(outcomes.killedFromOutside.endedBy).toBeUndefined();
+    // why: Windows has no signals, so a process that kills itself there exits with code 1.
+    if (process.platform !== "win32") {
+      const killedFromOutside = await runner.run(
+        process.execPath,
+        ["-e", "process.kill(process.pid, 'SIGKILL')"],
+        longDeadline,
+      );
+      expect(killedFromOutside).toMatchObject({ code: null, signal: "SIGKILL" });
+      expect(killedFromOutside.endedBy).toBeUndefined();
+    }
     await expect(
-      runner.run("/nonexistent/simlock-policy", [], { input: "{}\n" }),
+      runner.run("/nonexistent/simlock-policy", [], { ...longDeadline, input: "{}\n" }),
     ).rejects.toBeInstanceOf(ProcessSpawnError);
   });
 
-  it("kills a process that exceeds its timeout", async () => {
+  it.each([
+    { deadline: "its timeoutMs", timeoutMs: 100 },
+    { deadline: "once when its timeoutMs is 0", timeoutMs: 0 },
+    { deadline: "once when its timeoutMs is Infinity", timeoutMs: Infinity },
+  ])("run ends a child that never exits, at $deadline", async ({ timeoutMs }) => {
     const runner = new NodeProcessRunner();
 
-    await expect(
-      runner.run(process.execPath, ["-e", "setInterval(() => {}, 1_000)"], {
-        timeoutMs: 100,
-      }),
-    ).resolves.toMatchObject({ code: null, stderr: "", stdout: "" });
+    // why: the child exits on its own after 2 s, so a run with no deadline fails on the assertion instead of waiting out vitest's timeout.
+    const outcome = await runner.run(
+      process.execPath,
+      ["-e", "setTimeout(() => process.exit(0), 2_000)"],
+      { timeoutMs },
+    );
+
+    expect(outcome).toMatchObject({ code: null, endedBy: "timeout", signal: "SIGTERM" });
   });
 
   // why: real end-to-end coverage of the SIGTERM -> SIGKILL escalation: a child that installs a
@@ -736,7 +811,7 @@ describe("NodeProcessRunner", () => {
 
   it("settles wait() when a detached grandchild keeps the stdio pipe open after the process exits", async () => {
     const runner = new NodeProcessRunner({ exitGraceMs: 100 });
-    // The child forks its own detached grandchild that inherits our pipe's write
+    // why: The child forks its own detached grandchild that inherits our pipe's write
     // end, prints the grandchild's pid, then exits immediately -- reproducing the
     // real defect, where a surviving grandchild silences `close` even though the
     // process wait() is meant to be waiting for is already gone.
@@ -760,7 +835,7 @@ describe("NodeProcessRunner", () => {
       grandchildPid = Number((await lines.next()).value);
       const printedAt = Date.now();
 
-      // Race a generous but bounded timeout so a regression here fails as a clear
+      // why: Race a generous but bounded timeout so a regression here fails as a clear
       // assertion instead of vitest's own suite-wide test timeout.
       const result = await Promise.race([
         handle.wait(),
@@ -781,7 +856,7 @@ describe("NodeProcessRunner", () => {
         try {
           process.kill(grandchildPid, "SIGKILL");
         } catch {
-          // Already gone by the time we get here.
+          // why: Already gone by the time we get here.
         }
       }
     }
@@ -802,7 +877,7 @@ describe("NodeProcessRunner", () => {
             process.execPath,
             [
               "-e",
-              // console.log appends its own newline, which keeps this three-deep
+              // why: console.log appends its own newline, which keeps this three-deep
               // nested source free of escape sequences that have to survive two
               // rounds of string parsing on the way down.
               "let n = 0; const t = setInterval(() => { console.log('chunk-' + n); if (++n === 6) { clearInterval(t); setTimeout(() => {}, 3_000); } }, 100);",
@@ -831,7 +906,7 @@ describe("NodeProcessRunner", () => {
         try {
           process.kill(grandchildPid, "SIGKILL");
         } catch {
-          // Already gone by the time we get here.
+          // why: Already gone by the time we get here.
         }
       }
     }
@@ -839,7 +914,7 @@ describe("NodeProcessRunner", () => {
 });
 
 describe("NodeProcessRunner: line ends", () => {
-  // Writes each argument as its own chunk, 50 ms apart, so a test controls where one chunk
+  // why: Writes each argument as its own chunk, 50 ms apart, so a test controls where one chunk
   // ends and the next begins.
   const writeChunks =
     "const parts = process.argv.slice(1); let i = 0;" +
@@ -913,8 +988,9 @@ describe("NodeProcessRunner: line ends", () => {
     const runner = new NodeProcessRunner();
     const args = ["-e", writeChunks, "[=  ] 10%\r", "\n[== ] 20%\r\n", "\r[===] 30%\n"];
 
-    const byDefault = await runner.run(process.execPath, args);
+    const byDefault = await runner.run(process.execPath, args, longDeadline);
     const carriageReturnToo = await runner.run(process.execPath, args, {
+      ...longDeadline,
       lineEnd: "carriage-return-too",
     });
 

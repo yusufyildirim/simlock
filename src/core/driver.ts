@@ -30,9 +30,11 @@ export interface ExactDeviceRequest {
   readonly mode?: DeviceMode;
   readonly imageTag?: string;
   readonly except?: readonly string[];
+  /** why: set only by leasing's attempt with a worker's default image tag, never from the wire; the Android driver then counts only images built for its host CPU (ADR 0078 §2). */
+  readonly defaultTag?: true;
 }
 
-export interface DeviceRequest extends Omit<ExactDeviceRequest, "model"> {
+export interface DeviceRequest extends Omit<ExactDeviceRequest, "defaultTag" | "model"> {
   /** why: the name of the baseline the request wants a copy of; the coordinator checks it against the baseline and resolves the spec from it. */
   readonly baseline?: string;
   readonly model?: string;
@@ -52,10 +54,18 @@ export type VirtualDriverDevice = DriverDevice & { readonly physical: false };
 export type PhysicalDriverDevice = DriverDevice & {
   readonly physical: true;
   readonly enrolledApps: readonly string[];
+  /** why: set for a network phone only, so the driver checks it still reaches that phone (ADR 0080 §2). */
+  readonly hardwareSerial?: string;
 };
 
 export function isPhysicalDriverDevice(device: DriverDevice): device is PhysicalDriverDevice {
   return (device as Partial<PhysicalDriverDevice>).physical === true;
+}
+
+/** why: what a presence read asks about one enrolled phone; the hardware serial lets a driver tell a phone from another one at the same network address (ADR 0080 §2). */
+export interface EnrolledPhysical {
+  readonly driverDeviceId: string;
+  readonly hardwareSerial?: string;
 }
 
 export interface PresentPhysical {
@@ -75,7 +85,12 @@ export function toDriverDevice(device: DeviceRecord): VirtualDriverDevice | Phys
     driverData: device.driverData,
   };
   return device.physical
-    ? { ...base, enrolledApps: device.enrolledApps, physical: true }
+    ? {
+        ...base,
+        enrolledApps: device.enrolledApps,
+        ...(device.hardwareSerial === undefined ? {} : { hardwareSerial: device.hardwareSerial }),
+        physical: true,
+      }
     : { ...base, physical: false };
 }
 
@@ -226,6 +241,8 @@ export type PhysicalInspection =
       readonly osVersion: string;
       readonly class: PhysicalClass;
       readonly apps: readonly string[];
+      /** why: a network phone's `ro.serialno`, so one phone keeps one record whatever address it is reached at (ADR 0080 §2); absent for USB phones. */
+      readonly hardwareSerial?: string;
     }
   | {
       readonly enrollable: false;
@@ -246,6 +263,18 @@ export interface DriverSource {
   readonly staleReason?: string;
   /** why: a simulator in the sources set that no row names; only `doctor --purge-orphans` destroys it, never nuke (ADR 0061 §1). */
   readonly orphan?: true;
+  /** why: set on a seed only: whether it was saved after a copy of it settled (ADR 0090); absent on a baseline. */
+  readonly settled?: boolean;
+  /** why: set on a seed only: the plain leases copied from it since it was made; absent on a baseline. */
+  readonly leases?: number;
+}
+
+/** why: ADR 0090 §3: what a driver answers once it has replaced a quick seed with its settled copy. */
+export interface DriverSettleResult {
+  readonly sourceId: string;
+  readonly sizeBytes?: number;
+  readonly settledAfterMs: number;
+  readonly reason: "idle" | "cap";
 }
 
 export interface Driver {
@@ -264,7 +293,7 @@ export interface Driver {
   revalidateRoot(): Promise<void>;
   resolveSpec(request: ExactDeviceRequest): Promise<VirtualSpec>;
   /**
-   * why: ADR 0076: two runtimes of one platform can share a version (iOS 27.0 and tvOS 27.0), so the
+   * why: ADR 0097: two runtimes of one platform can share a version (iOS 27.0 and tvOS 27.0), so the
    * component a device runs on is the driver's answer, named as `listComponents` names it; core
    * counts a component's devices by it.
    */
@@ -292,6 +321,22 @@ export interface Driver {
   listSources(): Promise<readonly DriverSource[]>;
   destroySource(sourceId: string): Promise<void>;
   /**
+   * why: ADR 0090 §3: boots a copy of the ready quick seed `sourceId`, waits until the copy's own
+   * processes are idle, saves it as the kind's new seed and deletes the quick seed. Absent on a
+   * driver that does not settle, which core never asks. Rejects with the signal's reason when aborted.
+   */
+  settleSeed?(
+    sourceId: string,
+    options: { readonly signal: AbortSignal },
+  ): Promise<DriverSettleResult>;
+  /** why: ADR 0090 §4: the kind's fresh ready seed, made as a provision would if it is missing or stale. */
+  ensureSeed?(spec: VirtualSpec): Promise<{
+    readonly sourceId: string;
+    readonly settled: boolean;
+    readonly leases: number;
+    readonly sizeBytes?: number;
+  }>;
+  /**
    * why: keeps a copy of a device as a baseline source (ADR 0061 §4). The driver writes the
    * source's row, kind `baseline`, state `making`, before any folder or simulator exists, shuts the
    * device down cleanly itself, makes the copy in its own sources area and sets the row `ready`.
@@ -312,6 +357,8 @@ export interface Driver {
       readonly purpose: "prepare" | "recover";
       readonly mode: DeviceMode;
       readonly except?: readonly string[];
+      /** why: the lease's label, given on a `prepare` boot made for a lease; a driver that can name its device by it does. */
+      readonly label?: string;
     },
   ): Promise<DriverDevice>;
   reclaim(
@@ -326,7 +373,7 @@ export interface Driver {
   destroy(device: VirtualDriverDevice): Promise<void>;
   listManaged(): Promise<DriverReality>;
   inspectPhysical(id: string): Promise<PhysicalInspection>;
-  listPresentPhysical(enrolledIds: readonly string[]): Promise<readonly PresentPhysical[]>;
+  listPresentPhysical(enrolled: readonly EnrolledPhysical[]): Promise<readonly PresentPhysical[]>;
   /** why: a read made beyond enrolled IDs; canonical IDs of the phones on USB in any state, sorted, no duplicates, and a throw (never an empty list) when the platform cannot be read. */
   listAttachedPhysical(): Promise<readonly string[]>;
   listCatalog(): Promise<DriverCatalogEntry>;
@@ -694,6 +741,27 @@ export class BootTimeoutError extends Error {
   }
 }
 
+/** why: a settle or the make an operator asked for failed, or the operator's 60 minutes ran out (ADR 0090 §4). */
+export class SeedSettleFailedError extends Error {
+  constructor(
+    readonly platform: Platform,
+    readonly model: string,
+    readonly reason: "failed" | "timed-out",
+    message: string,
+  ) {
+    super(message);
+    this.name = "SeedSettleFailedError";
+  }
+}
+
+/** why: the daemon is stopping, so the settler takes no more work (ADR 0090 §2). */
+export class SeedSettlerStoppedError extends Error {
+  constructor() {
+    super("The daemon is stopping");
+    this.name = "SeedSettlerStoppedError";
+  }
+}
+
 export class DriverCrashError extends Error {
   constructor(message: string) {
     super(message);
@@ -706,9 +774,10 @@ export class InsufficientDiskSpaceError extends Error {
     readonly platform: Platform,
     readonly requiredBytes: number,
     readonly availableBytes: number,
+    action = `install a ${platform} component`,
   ) {
     super(
-      `Not enough free disk space to install a ${platform} component: needs ~` +
+      `Not enough free disk space to ${action}: needs ~` +
         `${formatGibibytes(requiredBytes)} free, only ${formatGibibytes(availableBytes)} available`,
     );
     this.name = "InsufficientDiskSpaceError";
@@ -753,6 +822,7 @@ export class DiskSpaceGuard {
     platform: Platform,
     requiredBytes: number,
     path = ".",
+    action?: string,
   ): Promise<() => void> {
     const availableBytes = await filesystem.diskFree(path);
     const outstandingBytes = this.#outstandingBytesByPath.get(path) ?? 0;
@@ -762,6 +832,7 @@ export class DiskSpaceGuard {
         platform,
         requiredBytes,
         Math.max(0, effectivelyAvailableBytes),
+        action,
       );
     }
     this.#outstandingBytesByPath.set(path, outstandingBytes + requiredBytes);

@@ -7,8 +7,6 @@ export {
   type Config,
   type ConfigOverrides,
   type DaemonMode,
-  // fallow-ignore-next-line unused-type -- public Config surface (config.downloads.policy); no in-tree consumer names it directly yet
-  type DownloadPolicy,
   driverConfig,
   type DriverConfigEntry,
   effectiveAllowDownload,
@@ -19,6 +17,10 @@ export {
   REDACTED_VALUE,
   redactConfig,
 } from "./config.js";
+export {
+  // fallow-ignore-next-line unused-type -- public Config surface (config.downloads.policy); no in-tree consumer names it directly yet
+  type DownloadPolicy,
+} from "./config-types.js";
 export {
   type AbsentReason,
   DEVICE_CLASSES,
@@ -47,6 +49,7 @@ export {
   plannedCapacityDevice,
 } from "./capacity/index.js";
 export { automaticCleanupRules, type CleanupRule, type RegistryView } from "./cleanup/index.js";
+export { IdleWatch } from "./idle-watch.js";
 export { CleanupReaper } from "./reaper.js";
 export {
   booleanValue,
@@ -55,6 +58,7 @@ export {
   invalidValue,
   nonEmptyString,
   objectValidator,
+  positiveInteger,
   positiveNumber,
   stringArray,
 } from "./validation.js";
@@ -81,6 +85,7 @@ export {
   type DriverDevice,
   type DriverEstimate,
   type DriverReality,
+  type DriverSettleResult,
   type DriverSource,
   type DriverRejection,
   type DriverToolVersion,
@@ -96,6 +101,7 @@ export {
   type DriverRefusalReason,
   type VirtualDriverDevice,
   type PhysicalInspection,
+  type EnrolledPhysical,
   type PresentPhysical,
   toDriverDevice,
   uninstallPlan,
@@ -110,7 +116,10 @@ export {
   BadDeviceRequestError,
   KeptCategoriesError,
   UnsupportedRequestOptionError,
+  SeedSettleFailedError,
+  SeedSettlerStoppedError,
 } from "./driver.js";
+export type { SeedSettler } from "./seed-settle/index.js";
 export {
   DriverCatalog,
   NoDriverError,

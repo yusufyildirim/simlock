@@ -1,7 +1,7 @@
 # HTTP frontend
 
 Does: the network API — `/v1` routes, bearer token → session, SSE, lease-request resources, console files.
-Surface: [remote-agents.mdx](../../website/src/content/docs/docs/using-devices/remote-agents.mdx), [console.mdx](../../website/src/content/docs/docs/worker/console.mdx).
+Surface: [http-api.mdx](../../website/src/content/docs/docs/using-devices/http-api.mdx), [console.mdx](../../website/src/content/docs/docs/reference/console.mdx).
 
 ## Rules
 
@@ -21,7 +21,9 @@ Auth and answers:
 - No secret or hash in a body: `token.list`'s output schema has neither. The secret is shown once, by `token.create`.
 - An error nothing recognizes answers `INTERNAL`, "Internal error", and is logged; its own message never leaves.
 - The ETag step buffers a body to hash it, so it runs only on a JSON answer under `/v1` that is not a mount's. A stream's or a mount's body is never read.
+- The `request` log line carries `code` on an answer `errorResponse` wrote, which records it on the context. The log step reads no body, so a mount's own answer and a worker's answer relayed by a gateway log their status alone.
 - `emptyBodyAsNone` runs before the validator on a route whose body is optional: an empty body is read as none, whatever the content type.
+- An answer sent before its request body arrived (a refused upload, any early 4xx or 5xx) ends the connection: `server.ts` destroys the socket `UNREAD_BODY_LINGER_MS` after the answer unless the body ended by then. It is the only bound, since `requestTimeout` is off, and never waits on the adapter's half-close.
 
 Route declarations:
 
@@ -29,6 +31,7 @@ Route declarations:
 - A handler's JSON reply is type-checked against its declaration, never at run time. A stream or a bodiless 204 returns any `Response`.
 - `buildOpenApiDocument` writes the document from the same declarations, plus the routes of every module definition that carries `http`. `core-routes.test.ts` checks that every route the app serves is declared, and that its first path segment is in the contract's `CORE_ROUTE_SEGMENTS`, which a module's name may not start with.
 - A module's lease route (`HttpLeaseRoute`) gets the lease already resolved with `lease.get`: the owner or an operator; anyone else, and an unknown id, get 404 `UNKNOWN_LEASE`. The module never checks an owner, and http knows a module only by its name.
+- `GET /v1/session` is the daemon protocol over a WebSocket (ADR 0081): `app.session` runs `requireAuth`, then hands the connection and `buildHttpSession(identity)` to `deps.acceptSession`. An identity with `expiresAt` ends its session then. A plain GET answers 426.
 - A WebSocket upgrade of a lease route goes through `app.leaseSocket`, which runs the same auth and lease resolution, then the route's `socket.open`. A route with no `socket` answers 404 to an upgrade.
 
 Lease requests:
@@ -47,4 +50,4 @@ Streams:
 
 - **The notice buffer is the last frontend-held state.** It is in memory and resets on a daemon restart, so a polling client loses the health facts it had not drained. It needs a durable record of why a lease ended first.
 - **Single-lease reads answer 404, not 403, for an unowned lease.** `GET /v1/leases/{id}` and its `/events` dispatch `lease.get`, which answers `UNKNOWN_LEASE` for a lease that is not there and for one the caller does not own alike. Renew and release dispatch directly and answer 403.
-- **Error codes outside the contract union.** `UNAUTHENTICATED`, `UNKNOWN_LEASE_REQUEST`, `REQUEST_NOT_CANCELLABLE`, `REQUEST_CANCELLED` (`errors.ts`) have no `ERROR_TABLE` row, so a typed client sees `UNKNOWN_DAEMON_ERROR`.
+- **Error codes outside the contract union.** `UNKNOWN_LEASE_REQUEST`, `REQUEST_NOT_CANCELLABLE`, `REQUEST_CANCELLED` (`errors.ts`) have no `ERROR_TABLE` row, so a typed client sees `UNKNOWN_DAEMON_ERROR`.

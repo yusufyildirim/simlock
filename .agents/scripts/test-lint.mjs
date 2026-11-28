@@ -6,7 +6,13 @@
 //
 //   testing 5   bounds real time: `expect(...).toBeLessThan/GreaterThan` on `Date.now()`,
 //               `performance.now()` or `process.hrtime`, or on an x assigned from one of them in
-//               the same test; `*.timing.test.ts` and `e2e/slow-*` files are exempt
+//               the same test; `*.timing.test.ts` files are exempt, and `e2e/slow-*` files
+//               are judged by the next rule instead
+//   testing 5   in an `e2e/slow-*` file, bounds real time from above outside the helper:
+//               `expect(...).toBeLessThan/toBeLessThanOrEqual` on a clock as above (the `expect`
+//               may start on an earlier line), or against a bound read as milliseconds (a number
+//               of 1000 or more, or a name ending in `_MS` or `Ms`); `withinBudget(...)` from
+//               `e2e/helpers` is the allowed form
 //   testing 5   skips, focuses or defers a test: `it|test|describe.only|skip|todo`, or a
 //               `skipIf(`/`runIf(`; exempt when the line reads a `SIMLOCK_` variable, a
 //               `skipIf`/`runIf` on `process.platform`, and one in an `e2e/slow-*` file (the
@@ -34,6 +40,8 @@ import { changedFiles } from "./comments.mjs";
 
 const MESSAGES = {
   time: "a bound on real time goes in a *.timing.test.ts file or the slow lane; here drive a fake clock and assert the exact value (testing 5)",
+  budget:
+    "bound real time in the slow lane with withinBudget(name, measuredMs, budgetMs) from e2e/helpers, which grows the bound with host load and logs the value (testing 5)",
   skip: "never skip, focus or defer a test to get to green; fix it or delete it, and gate a live-device test on a SIMLOCK_ variable (testing 5)",
   vacuous:
     "this assertion also passes on a failure; assert the exact value, or the named error and its code (testing 10)",
@@ -67,6 +75,7 @@ const LINE_RULES = [
     applies: (file) => !TIMING_FILE.test(file) && !SLOW_LANE.test(file),
     breaks: (source, n) => boundsRealTime(source.codeLines, n),
   },
+  { rule: "budget", applies: (file) => SLOW_LANE.test(file), breaks: boundsSlowTime },
   { rule: "skip", applies: () => true, breaks: skips },
   { rule: "vacuous", applies: () => true, breaks: vacuous },
 ];
@@ -84,17 +93,18 @@ function sourceOf({ path: file, lines, added }) {
   return { file, lines, added, text, code, codeLines: code.split("\n"), starts: lineStarts(text) };
 }
 
-function testFindings(changed) {
+function testFindings(changed, split) {
   const source = sourceOf(changed);
   const rules = LINE_RULES.filter((entry) => entry.applies(source.file));
   const out = [...source.added]
     .sort((a, b) => a - b)
+    .filter((n) => !takeMovedLine(split.removed, source.lines[n - 1]))
     .flatMap((n) =>
       rules
         .filter((entry) => entry.breaks(source, n))
         .map((entry) => ({ path: source.file, line: n, rule: entry.rule })),
     );
-  const internal = internalImportLine(source);
+  const internal = internalImportLine(source, split.imported);
   if (internal !== undefined) out.push({ path: source.file, line: internal, rule: "internal" });
   return out;
 }
@@ -105,6 +115,45 @@ function boundsRealTime(codeLines, n) {
   if (new RegExp(`\\bexpect\\s*\\([^;]*${CLOCK.source}`).test(line)) return true;
   const bound = /\bexpect\s*\(\s*(\w+)\s*[,)]/.exec(line);
   return bound !== null && assignedFromClock(codeLines, n, bound[1]);
+}
+
+// why: a slow test's bound is rarely on a clock read in the same statement: it is on a gap between
+// recorded arrivals, an event's timestamp or a duration the daemon logged. So the bound's own
+// argument is read too, and a number of 1000 or more, or a name that says milliseconds, is time.
+function boundsSlowTime(source, n) {
+  const line = source.codeLines[n - 1] ?? "";
+  const offset = source.starts[n - 1];
+  return [...line.matchAll(/\.toBeLessThan(?:OrEqual)?\s*\(/g)].some((m) => {
+    const open = offset + m.index + m[0].length - 1;
+    const bound = source.code.slice(open + 1, closing(source.code, open) - 1);
+    return readsAsMilliseconds(bound) || subjectReadsClock(source, offset + m.index);
+  });
+}
+
+function readsAsMilliseconds(bound) {
+  if (/\b\w*(?:_MS|Ms)\b/.test(bound)) return true;
+  return [...bound.matchAll(/\b\d[\d_]*\b/g)].some((m) => Number(m[0].replaceAll("_", "")) >= 1000);
+}
+
+// why: the `expect(` whose closing bracket sits right before the matcher at <matcher>; with a
+// message as its second argument it starts lines above, which the line-by-line rule cannot see.
+function subjectReadsClock({ code, codeLines, starts }, matcher) {
+  for (
+    let at = code.lastIndexOf("expect", matcher);
+    at !== -1;
+    at = code.lastIndexOf("expect", at - 1)
+  ) {
+    const open = /^expect\s*\(/.exec(code.slice(at, at + 16));
+    if (open === null) continue;
+    const end = closing(code, at + open[0].length - 1);
+    if (end > matcher) continue;
+    if (code.slice(end, matcher).trim() !== "") return false;
+    const subject = code.slice(at, end);
+    if (CLOCK.test(subject)) return true;
+    const name = /^expect\s*\(\s*(\w+)\s*[,)]/.exec(subject);
+    return name !== null && assignedFromClock(codeLines, lineOf(starts, at), name[1]);
+  }
+  return false;
 }
 
 function assignedFromClock(codeLines, n, name) {
@@ -143,20 +192,22 @@ function optionalCallInExpect(code, offset, line) {
   });
 }
 
-function internalImportLine(source) {
-  if (!exists(`${path.posix.dirname(source.file)}/index.ts`)) return undefined;
-  const line = firstAddedInternalImport(source);
+function internalImportLine(source, imported) {
+  const dir = path.posix.dirname(source.file);
+  if (!exists(`${dir}/index.ts`)) return undefined;
+  const line = firstAddedInternalImport(source, imported.get(dir) ?? new Set());
   if (line === undefined) return undefined;
   const first = firstTestBlock(source.codeLines);
   if (first === -1) return undefined;
   return hasWhyAbove(source.lines, source.codeLines, first) ? undefined : line;
 }
 
-function firstAddedInternalImport({ text, code, starts, added }) {
-  const importRe =
-    /^[ \t]*import\s+(type\s+)?(?:[^;]*?)\bfrom\s*["']\.\/([^"'/]+?)(?:\.[jt]sx?)?["']/gm;
-  return [...text.matchAll(importRe)]
-    .filter((m) => isInternalValueImport(m, code))
+const IMPORT_RE =
+  /^[ \t]*import\s+(type\s+)?(?:[^;]*?)\bfrom\s*["']\.\/([^"'/]+?)(?:\.[jt]sx?)?["']/gm;
+
+function firstAddedInternalImport({ text, code, starts, added }, carried) {
+  return [...text.matchAll(IMPORT_RE)]
+    .filter((m) => isInternalValueImport(m, code) && !carried.has(m[2]))
     .map((m) => lineOf(starts, m.index + m[0].length - 1))
     .find((line) => added.has(line));
 }
@@ -170,6 +221,57 @@ function firstTestBlock(codeLines) {
   const first = codeLines.findIndex((l) => /^\s*describe\b[\w.]*\s*\(/.test(l));
   if (first !== -1) return first;
   return codeLines.findIndex((l) => /^\s*(?:it|test)\b[\w.]*\s*\(/.test(l));
+}
+
+function takeMovedLine(removed, line) {
+  const text = line.trim();
+  const n = removed.get(text) ?? 0;
+  if (n === 0) return false;
+  removed.set(text, n - 1);
+  return true;
+}
+
+// why: a split moves tests between files unchanged, so a line the diff adds to one test file while
+// it removes the same line from another is not new (one removal excuses one addition), and a test
+// file that imports an internal sibling a test file of its directory already imported before the
+// split carries that file's reason with it rather than adding a new one.
+function splitTests(base, head) {
+  const from = gitText(["merge-base", base, head ?? "HEAD"]).trim();
+  const range = head === undefined ? [from] : [from, head];
+  return { removed: removedTestLines(range), imported: internalImportsBefore(from, range) };
+}
+
+function removedTestLines(range) {
+  const removed = new Map();
+  const diff = gitText([
+    "diff",
+    "-U0",
+    "--no-color",
+    "--no-renames",
+    ...range,
+    "--",
+    "*.test.ts",
+    "*.test.tsx",
+  ]);
+  const lines = diff.split("\n").filter((line) => line.startsWith("-") && !line.startsWith("--- "));
+  for (const text of lines.map((line) => line.slice(1).trim()).filter((text) => text !== "")) {
+    removed.set(text, (removed.get(text) ?? 0) + 1);
+  }
+  return removed;
+}
+
+function internalImportsBefore(from, range) {
+  const imported = new Map();
+  const shrunk = gitText(["diff", "--name-only", "--no-renames", "--diff-filter=MD", ...range]);
+  for (const file of shrunk.split("\n").filter((f) => TEST_FILE.test(f))) {
+    const text = revisionText(from, file);
+    const code = mask(text);
+    const dir = path.posix.dirname(file);
+    const names = imported.get(dir) ?? new Set();
+    for (const m of text.matchAll(IMPORT_RE)) if (isInternalValueImport(m, code)) names.add(m[2]);
+    imported.set(dir, names);
+  }
+  return imported;
 }
 
 function contractFindings(changed, moved) {
@@ -503,9 +605,10 @@ if (base === undefined || (args.includes("--head") && head === undefined)) usage
 
 const findings = [];
 const moved = movedContractDeclarations(base, head);
+const split = splitTests(base, head);
 for (const file of changedFiles({ base, head, files: files.length > 0 ? files : null })) {
   if (PIN_FILE.test(file.path)) continue;
-  if (TEST_FILE.test(file.path)) findings.push(...testFindings(file));
+  if (TEST_FILE.test(file.path)) findings.push(...testFindings(file, split));
   else if (CONTRACT_FILE.test(file.path) && !HELPER_FILE.test(file.path)) {
     findings.push(...contractFindings(file, moved));
   }

@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { MemoryFilesystem } from "./filesystem.js";
@@ -26,7 +26,7 @@ describe("resolveDaemonSocketPath", () => {
   });
 
   /**
-   * The boundary itself, because the three cases above pass against a limit of 104 or 108 as
+   * why: The boundary itself, because the three cases above pass against a limit of 104 or 108 as
    * readily as against the correct 103/107. `sun_path` holds the terminating NUL, so the
    * usable length is one less than the struct field -- an off-by-one here is a socket the
    * kernel refuses with `EINVAL` at bind time, which is the failure this check exists to
@@ -44,9 +44,9 @@ describe("resolveDaemonSocketPath", () => {
     expect(() => resolveDaemonSocketPath(`${atLimit}x`, platform)).toThrow(SocketPathTooLongError);
   });
 
-  /** A multi-byte home is measured in bytes, not UTF-16 code units -- `sun_path` is bytes. */
+  /** why: A multi-byte home is measured in bytes, not UTF-16 code units -- `sun_path` is bytes. */
   it("measures the limit in bytes, not characters", () => {
-    // 60 two-byte characters plus "/daemon.sock" is 132 bytes but only 72 code units, so a
+    // why: 60 two-byte characters plus "/daemon.sock" is 132 bytes but only 72 code units, so a
     // length-based check would wave it through on both platforms.
     const home = `/${"é".repeat(60)}`;
     expect(home.length).toBeLessThan(103);
@@ -70,6 +70,13 @@ describe("resolveDaemonSocketPath", () => {
 
       expect(endpoint).toMatch(/^\\\\\.\\pipe\\simlock-[0-9a-f]{16}$/);
       expect(isPipeEndpoint(endpoint)).toBe(true);
+    });
+
+    it("names the pipe simlock- and the first 16 hex characters of the SHA-256 of the lower-cased data directory, as the client docs say", () => {
+      // why: `printf '%s' 'c:\users\me\.simlock' | shasum -a 256` starts 9b8d70a31742e257.
+      expect(resolveDaemonSocketPath(home, "win32")).toBe(
+        String.raw`\\.\pipe\simlock-9b8d70a31742e257`,
+      );
     });
 
     it("gives one data directory one name, whatever its case, and two directories two", () => {
@@ -103,7 +110,9 @@ describe("resolveSimlockHome", () => {
   });
 
   it("uses SIMLOCK_HOME when set", () => {
-    expect(resolveSimlockHome({ SIMLOCK_HOME: "/tmp/custom-home" })).toBe("/tmp/custom-home");
+    expect(resolveSimlockHome({ SIMLOCK_HOME: "/tmp/custom-home" })).toBe(
+      resolve("/tmp/custom-home"),
+    );
   });
 
   it("makes a relative SIMLOCK_HOME absolute, since device roots derived from it must be", () => {
@@ -114,7 +123,7 @@ describe("resolveSimlockHome", () => {
 
   it("normalises a SIMLOCK_HOME that is absolute but not canonical", () => {
     expect(resolveSimlockHome({ SIMLOCK_HOME: "/tmp/custom-home/../other-home" })).toBe(
-      "/tmp/other-home",
+      resolve("/tmp/other-home"),
     );
   });
 });
@@ -123,7 +132,7 @@ describe("resolveDaemonHome", () => {
   const root = "/home/me/.simlock";
 
   it.each([
-    ["gateway", "gateway", `${root}/gateway`],
+    ["gateway", "gateway", join(root, "gateway")],
     [undefined, "worker", root],
   ] as const)(
     "sends the gateway flag to <root>/gateway and everything else to <root> (flag %s)",
@@ -233,7 +242,7 @@ describe("resolveDaemonHome", () => {
     await inner.writeFileAtomic(`${root}/gateway/config.json`, "{}");
     const filesystem = {
       exists: (path: string) =>
-        path === `${root}/instance.json`
+        path === join(root, "instance.json")
           ? Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }))
           : inner.exists(path),
     };

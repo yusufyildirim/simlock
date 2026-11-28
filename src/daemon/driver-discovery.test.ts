@@ -1,8 +1,9 @@
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Config, OWNED_ROOT_MARKER_FILE, type OwnedRootError } from "../core/index.js";
 import { androidDriverConfig } from "../drivers/android/index.js";
+import { binaries } from "../drivers/android/testing.js";
 import { IosSimctlDriver, iosDriverConfig } from "../drivers/ios/index.js";
 import { EventBus } from "../bus/index.js";
 import {
@@ -169,9 +170,7 @@ describe("discoverDrivers on a host with an Android SDK", () => {
     const { drivers, rejections } = await discoverAndroid(filesystem, probe, [4242]);
 
     expect(rejections).toEqual([]);
-    expect(drivers.find((driver) => driver.platform === "android")?.deviceRoot).toBe(
-      join(SIMLOCK_HOME, "devices", "android"),
-    );
+    expect(drivers.find((driver) => driver.platform === "android")?.deviceRoot).toBe(ANDROID_ROOT);
   });
 
   it.each([
@@ -184,7 +183,7 @@ describe("discoverDrivers on a host with an Android SDK", () => {
     },
     {
       platform: "android",
-      root: join(SIMLOCK_HOME, "devices", "android"),
+      root: ANDROID_ROOT,
       discover: async (filesystem: MemoryFilesystem) => {
         await filesystem.mkdirp(SIMLOCK_HOME);
         await filesystem.writeFileAtomic(
@@ -204,7 +203,7 @@ describe("discoverDrivers on a host with an Android SDK", () => {
 
       expect(rename).toHaveBeenCalledWith(
         expect.stringMatching(
-          new RegExp(`/devices/\\.${platform}\\.${process.pid}\\.[^/]+\\.staging$`),
+          new RegExp(`[\\\\/]devices[\\\\/]\\.${platform}\\.${process.pid}\\.[^\\\\/]+\\.staging$`),
         ),
         root,
       );
@@ -220,11 +219,11 @@ describe("discoverDrivers on a host with an Android SDK", () => {
     );
     const processRunner = new ScriptedProcessRunner([
       {
-        match: { args: ["devices"], command: "/android-sdk/platform-tools/adb" },
+        match: { args: ["devices"], command: binaries.adb },
         result: { code: 0, stderr: "", stdout: "List of devices attached\n" },
       },
       {
-        match: { args: ["-help"], command: "/android-sdk/emulator/emulator" },
+        match: { args: ["-help"], command: binaries.emulator },
         result: { code: 0, stderr: "", stdout: "  -crash-report-mode <mode>  crash reporting\n" },
       },
     ]);
@@ -270,6 +269,8 @@ describe("discoverDrivers on a host with an Android SDK", () => {
         "-grpc-use-token",
         "-crash-report-mode",
         "never",
+        "-feature",
+        "-WiFiPacketStream",
         "-no-window",
         "-gpu",
         "host",
@@ -277,6 +278,28 @@ describe("discoverDrivers on a host with an Android SDK", () => {
         "-no-snapshot-load",
       ],
     ]);
+  });
+
+  it("hands the Android driver the worker's default image tag, which its advisories check against the installed images", async () => {
+    const filesystem = await androidSdk();
+    await filesystem.mkdirp("/android-sdk/system-images/android-35/google_apis/arm64-v8a");
+    await filesystem.mkdirp(SIMLOCK_HOME);
+    await filesystem.writeFileAtomic(
+      join(SIMLOCK_HOME, "adb-server.json"),
+      JSON.stringify({ pid: 4242, port: 5038, startedAt: 1 }),
+    );
+
+    const { drivers } = await discoverAndroid(filesystem, new FakeTcpProbe([5038]), [4242], {
+      androidDefaultImageTag: "gogle_apis",
+      processRunner: new ScriptedProcessRunner([]),
+    });
+    const advisories = await drivers
+      .find((driver) => driver.platform === "android")
+      ?.advisories?.();
+
+    expect(advisories?.map((advisory) => advisory.code)).toContain(
+      "default-image-tag-not-installed",
+    );
   });
 
   it.each([
@@ -329,7 +352,7 @@ describe("discoverDrivers on a host with an Android SDK", () => {
         {
           match: {
             args: ["list", "device"],
-            command: "/android-sdk/cmdline-tools/latest/bin/avdmanager",
+            command: binaries.avdmanager,
           },
           result: { code: 0, stderr: "", stdout: "Available devices:\n" },
         },
@@ -438,7 +461,7 @@ describe("discoverDrivers on a host with an Android SDK", () => {
         processRunner: runner,
       });
       const driver = drivers.find((candidate) => candidate.platform === "android");
-      const avdHome = join(SIMLOCK_HOME, "devices", "android", "device-1");
+      const avdHome = join(ANDROID_ROOT, "device-1");
       await filesystem.mkdirp(join(avdHome, "simlock.avd"));
       const ready = driver!.makeReady(
         {
@@ -491,12 +514,7 @@ describe("discoverDrivers on a host with an Android SDK", () => {
   async function androidSdk(): Promise<MemoryFilesystem> {
     const filesystem = new MemoryFilesystem();
     process.env.ANDROID_HOME = "/android-sdk";
-    for (const binary of [
-      "/android-sdk/platform-tools/adb",
-      "/android-sdk/emulator/emulator",
-      "/android-sdk/cmdline-tools/latest/bin/avdmanager",
-      "/android-sdk/cmdline-tools/latest/bin/sdkmanager",
-    ]) {
+    for (const binary of Object.values(binaries)) {
       await filesystem.mkdirp(binary.slice(0, binary.lastIndexOf("/")));
       await filesystem.writeFileAtomic(binary, "binary");
     }
@@ -510,7 +528,12 @@ describe("discoverDrivers on a host with an Android SDK", () => {
     overrides: Partial<
       Pick<
         DriverDiscoveryContext,
-        "androidConfig" | "clock" | "hostArch" | "logger" | "processRunner"
+        | "androidConfig"
+        | "clock"
+        | "androidDefaultImageTag"
+        | "hostArch"
+        | "logger"
+        | "processRunner"
       >
     > = {},
   ) {
@@ -540,7 +563,9 @@ describe("discoverDrivers on a host with an Android SDK", () => {
   }
 });
 
-const IOS_ROOT = join(SIMLOCK_HOME, "devices", "ios");
+// why: `ensureOwnedRoot` resolves the configured root, so on Windows the driver reads `D:\home\...`.
+const IOS_ROOT = resolve(SIMLOCK_HOME, "devices", "ios");
+const ANDROID_ROOT = resolve(SIMLOCK_HOME, "devices", "android");
 
 const INSTANCE_ID = "instance-1";
 
@@ -613,21 +638,49 @@ async function discoverIos(
 
 describe("deviceModeWiring", () => {
   it.each(["slim", "full"] as const)(
-    "maps ios.defaultMode %s to the default-mode map and to whether the iOS default is slim",
+    "maps ios.defaultMode %s to the default-mode map and to whether the iOS default is slim, and ios.modes to the served-mode map",
     (defaultMode) => {
       expect(
         deviceModeWiring({
+          android: { defaultModels: {}, virtualDevices: true },
           ios: {
             defaultMode,
             defaultModels: {},
+            modes: ["slim", "full"],
+            virtualDevices: true,
           },
         }),
-      ).toEqual({
+      ).toMatchObject({
         defaultModes: { ios: defaultMode },
+        servedModes: { ios: ["slim", "full"] },
         slimByDefault: defaultMode === "slim",
       });
     },
   );
+
+  it("passes android.defaultImageTag to leasing as the Android default tag, and nothing when it is unset", () => {
+    const ios = {
+      defaultMode: "full",
+      defaultModels: {},
+      modes: ["slim", "full"],
+      virtualDevices: true,
+    } as const;
+
+    expect(
+      deviceModeWiring({
+        android: {
+          defaultImageTag: "google_apis_playstore",
+          defaultModels: {},
+          virtualDevices: true,
+        },
+        ios,
+      }).defaultImageTags,
+    ).toEqual({ android: "google_apis_playstore" });
+    expect(
+      deviceModeWiring({ android: { defaultModels: {}, virtualDevices: true }, ios })
+        .defaultImageTags,
+    ).toStrictEqual({});
+  });
 });
 
 describe("modelPreferenceWiring", () => {
@@ -723,7 +776,9 @@ describe("processRunnerFor", () => {
       { match: { args: ["devices"], command: "adb" }, result: { code: 0, stderr: "", stdout: "" } },
     ]);
 
-    await processRunnerFor(level, inner, logger, clock).run("adb", ["devices"]);
+    await processRunnerFor(level, inner, logger, clock).run("adb", ["devices"], {
+      timeoutMs: 1_000,
+    });
     return sink.records.filter((record) => record.message === "process");
   }
 
@@ -826,7 +881,7 @@ describe("discoverDrivers with SIMLOCK_DRIVERS_MODULE", () => {
 
       expect((globalThis as Record<string, unknown>)[key]).toEqual({
         emulator,
-        simulator,
+        simulator: { ...simulator, createTimeoutMs: 30_000 },
         slim: { bootTimeoutMs: 600_000 },
       });
     } finally {

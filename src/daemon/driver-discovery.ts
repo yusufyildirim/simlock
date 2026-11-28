@@ -36,9 +36,11 @@ import {
   type IdGenerator,
   type Logger,
   NodeBytePipeLauncher,
+  NodeSqliteOpener,
   NodeTcpListenerFactory,
   NodeTcpStreamConnector,
   type ProcessRunner,
+  type ProcessTable,
   type ProcessSupervisor,
   type TcpProbe,
   type SqliteDatabase,
@@ -63,6 +65,8 @@ const PACKAGED_SCRCPY_SERVER = fileURLToPath(
 export interface DriverDiscoveryContext {
   readonly acceptAndroidLicenses?: boolean;
   readonly clock: Clock;
+  /** why: the worker's `android.defaultImageTag`, which the Android driver checks against its installed images. */
+  readonly androidDefaultImageTag?: string;
   readonly database: SqliteDatabase;
   readonly driversConfig: Config["drivers"];
   readonly eventBus: Pick<EventBus, "emit">;
@@ -79,6 +83,8 @@ export interface DriverDiscoveryContext {
   readonly instanceId: string;
   readonly logger: Logger;
   readonly processRunner: ProcessRunner;
+  /** why: the drivers' idle check reads the booted tree's CPU from it (ADR 0090). */
+  readonly processTable?: ProcessTable;
   readonly processSupervisor: ProcessSupervisor;
   readonly simlockHome: string;
   readonly tcpProbe: TcpProbe;
@@ -197,9 +203,11 @@ async function discoverIosDriver(
       idGenerator: options.idGenerator,
       instanceId: options.instanceId,
       logger: logger.child("ios"),
+      logsRoot: `${homedir()}/Library/Logs/CoreSimulator`,
       onSilenceFailed: logSilenceFailure(logger),
       onWindowFailed: logWindowFailure(logger),
       onSlimmed: emitSlimDiagnostic(options.eventBus),
+      sqliteOpener: new NodeSqliteOpener(),
       screenCapture: {
         baseEnvironment: process.env,
         command: PACKAGED_SCREEN_CAPTURE,
@@ -215,6 +223,7 @@ async function discoverIosDriver(
         });
       },
       processRunner: options.processRunner,
+      ...(options.processTable === undefined ? {} : { processTable: options.processTable }),
       simlockHome: options.simlockHome,
       tcpListener: new NodeTcpListenerFactory(),
       tcpProbe: options.tcpProbe,
@@ -273,6 +282,9 @@ async function discoverAndroidDriver(
       database: options.database,
       driverConfig: options.driversConfig["android"] ?? {},
       config: options.androidConfig,
+      ...(options.androidDefaultImageTag === undefined
+        ? {}
+        : { defaultImageTag: options.androidDefaultImageTag }),
       env: process.env,
       filesystem: options.filesystem,
       homeDirectory: homedir(),
@@ -282,6 +294,7 @@ async function discoverAndroidDriver(
       logger: logger.child("android"),
       onDiagnostic: (diagnostic) => logAndroidDiagnostic(logger, diagnostic),
       processRunner: options.processRunner,
+      processTable: options.processTable,
       processSupervisor: options.processSupervisor,
       scrcpyServerPath: PACKAGED_SCRCPY_SERVER,
       simlockHome: options.simlockHome,

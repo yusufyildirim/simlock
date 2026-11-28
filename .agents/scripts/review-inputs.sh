@@ -25,10 +25,9 @@
 #                          the repo that still name something the diff removed, or a word the
 #                          Retired words section of issue.md or feature.md names
 #   briefs/                every file in .agents/briefs/ as the base has it: each reviewer's
-#                          brief, and calibration.md, the findings reviews raised lately that
-#                          were rejected, which every reviewer reads first
-#   issue.md               the issue the PR closes: the second segment of a <kind>/<n> branch,
-#                          else the first "Closes #n" in the PR body
+#                          brief
+#   issue.md               the issue the PR closes: the second segment of a <kind>/<n> branch
+#                          (feature/<n>-adr[-suffix] is the feature <n>), else the first "Closes #n" in the PR body
 #   feature.md             the issue's parent: its GitHub parent, else its "Part of #n" line
 #   triage.md              a bug's triage report: the last comment with a Simplest fix section
 #   spec/                  every ADR that issue.md, feature.md, triage.md or the diff's ADR hunks
@@ -61,7 +60,7 @@ say() { echo "review-inputs: $*" >&2; }
 
 # why: a cloud session's GitHub proxy refuses GraphQL, which `gh pr`, `gh issue` and
 # `gh repo view` use, so this script calls repo-scoped REST only.
-nwo=${GH_REPO:-$(git remote get-url origin | sed -E 's#\.git$##; s#.*[/:]([^/:]+/[^/]+)$#\1#')}
+nwo=${GH_REPO:-$(git remote get-url origin | sed -E 's#\\#/#g; s#\.git$##; s#.*[/:]([^/:]+/[^/]+)$#\1#')}
 api() {
   at=$1
   shift
@@ -71,7 +70,7 @@ head_ref=$(api "pulls/$pr" -q .head.ref)
 base_ref=$(api "pulls/$pr" -q .base.ref)
 pr_body=$(api "pulls/$pr" -q '.body // ""' | tr -d '\r')
 
-# The PR head through GitHub's pull ref, which outlives a deleted branch. The temporary ref is
+# why: The PR head through GitHub's pull ref, which outlives a deleted branch. The temporary ref is
 # per PR, so two reviews running at once do not overwrite each other's.
 
 # why: a replay (REVIEW_HEAD and REVIEW_BASE, full SHAs, both or neither) reviews a frozen
@@ -140,6 +139,8 @@ fi
 
 tmp=${TMPDIR:-/tmp}
 out=$(mktemp -d "${tmp%/}/review-$pr.XXXXXX")
+# why: on Windows mktemp answers with an MSYS path (/tmp/...) that node and git cannot open.
+! command -v cygpath >/dev/null 2>&1 || out=$(cygpath -m "$out")
 mkdir "$out/spec" "$out/rules"
 
 git diff "$fork" "$head" >"$out/diff.patch"
@@ -169,6 +170,8 @@ issue=
 case $head_ref in
   bug/* | feature/* | refactor/* | task/*)
     n=${head_ref#*/}
+    # why: a feature's ADR branch is feature/<N>-adr (or -adr-<suffix>); its issue is the feature <N>.
+    case $head_ref in feature/[0-9]*-adr | feature/[0-9]*-adr-*) n=${n%%-adr*} ;; esac
     case $n in '' | *[!0-9]*) ;; *) issue=$n ;; esac
     ;;
 esac
@@ -211,8 +214,6 @@ if [ -n "$issue" ]; then
     fi
   fi
 
-  # Rule files under a "Rules in play" heading of the issue or its parent, up to the next
-  # heading: `events.md`, or "architecture rule 13".
   for f in "$out/issue.md" "$out/feature.md"; do
     [ -f "$f" ] || continue
     play="$play$(awk '
@@ -258,9 +259,6 @@ for f in "$out/issue.md" "$out/feature.md"; do [ ! -f "$f" ] || set -- "$@" "$f"
 # why: always written, so a reviewer can tell "the sweep found nothing" from "the sweep did not run".
 [ -s "$out/stale-refs.txt" ] || echo "(the sweep found no line naming anything the diff removed)" >"$out/stale-refs.txt"
 
-# ADRs by number, wherever the spec names them, or wherever the record an ADR diff adds or edits
-# names them: "ADR 0014", "ADR-0014", "ADRs 0004 and 0005", or a link to adr/0014-....md. Each
-# comes as the base has it; one this diff adds is in diff.patch alone.
 changed_adrs=$(git diff --name-only "$fork" "$head" -- docs/internal/adr/ \
   | grep -oE 'adr/[0-9]{4}-' | grep -oE '[0-9]{4}' || true)
 adrs=$({

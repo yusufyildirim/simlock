@@ -1,9 +1,13 @@
 // MODIFIED FILE — this file is copied from serve-sim (Copyright 2026 Evan Bacon, Apache-2.0;
-// see NOTICE.md and LICENSES/ in this package) and it is NOT verbatim upstream. simlock's change
-// is `deviceSetPath` and its use in `findSimDevice`, so that a simulator booted in a
-// simlock-owned `simctl --set` root can be found at all, and `nativeScreenSizes` being internal
-// instead of private, so the input mode can report the device's size; everything else here is
-// upstream's.
+// see NOTICE.md and LICENSES/ in this package) and it is NOT verbatim upstream. simlock's changes
+// are `deviceSetPath` and its use in `findSimDevice`, so that a simulator booted in a
+// simlock-owned `simctl --set` root can be found at all, `nativeScreenSizes` being internal
+// instead of private, so the input mode can report the device's size, the notice/copy split — the
+// callbacks only notice a composite, and `CopyStage` (FrameSelection.swift, ours) decides on the
+// pacing grid and copies on a queue of its own — and the callbacks hopping onto this actor
+// instead of asserting they already run on it, an assertion that trapped the 0.8.0 release build
+// on macOS 15.7.7 before it wrote a frame, and the `RegistrationRecord` that unregisters what a
+// killed program left behind; everything else here is upstream's.
 // `NOTICE.md` prints the one command that diffs this file against pristine upstream at the commit
 // we took it from. Read that notice before editing this file.
 import Foundation
@@ -25,14 +29,13 @@ actor FrameCapture {
     private let queue = DispatchSerialQueue(label: "frame-capture", qos: .userInteractive)
     nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
-    private var photocopier = Photocopier()
-    private var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    private var copyStage: CopyStage?
     private var frameCount: UInt64 = 0
     private(set) var capturedWidth: Int = 0
     private(set) var capturedHeight: Int = 0
     private var idleTimer: Task<Void, Never>?
     private var lastCaptureTime: ContinuousClock.Instant = .now
-    private var lastSeeds: [ObjectIdentifier: UInt32] = [:]
+    private var seedGate = SeedGate()
     private var rewireTickCount: Int = 0
     /// Interval at which the idle timer re-emits the current frame even when
     /// the simulator isn't rendering anything new. This is load-bearing for two
@@ -48,14 +51,15 @@ actor FrameCapture {
 
     private var descriptors: [NSObject] = []
     private var callbackUUIDs: [ObjectIdentifier: UUID] = [:]
+    private var recordedUDID = ""
     private var ioClient: NSObject?
     private var expectedScreenSizes: [FramebufferSurfaceSize] = []
     private var preferredScreenSize: FramebufferSurfaceSize?
     private var didLogRejectedPresentationSurface = false
     private var didLogMissingExpectedSurface = false
 
-    func start(deviceUDID: String, onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void) throws {
-        self.onFrame = onFrame
+    func start(deviceUDID: String, fps: Int, onFrame: @escaping @Sendable (CVPixelBuffer, UInt64) -> Void) throws {
+        self.copyStage = CopyStage(fps: fps, onFrame: onFrame)
 
         SimFrameworks.load()
         guard let device = Self.findSimDevice(udid: deviceUDID) else {
@@ -66,6 +70,7 @@ actor FrameCapture {
         guard state == "Booted" else {
             throw makeError(2, "Device not booted (state: \(state))")
         }
+        self.recordedUDID = deviceUDID
         self.expectedScreenSizes = Self.nativeScreenSizes(for: device)
         if expectedScreenSizes.count > 1 {
             let summary = expectedScreenSizes.map { "\($0.width)x\($0.height)" }.joined(separator: ", ")
@@ -108,14 +113,27 @@ actor FrameCapture {
             }
         }
         callbackUUIDs.removeAll()
-        lastSeeds.removeAll()
+        seedGate.reset()
         descriptors = candidates
+
+        // why: a program that was killed or crashed never unregistered, and the simulator's renderer
+        // logs one fault per frame for each registration left, until the simulator shuts down. The
+        // dead program's record names them; which descriptor held which is not recorded, so each
+        // is tried on every descriptor. `e2e/slow-ios-stream.test.ts` shows on a real simulator
+        // that this silences the faults.
+        let record = RegistrationRecord(deviceUDID: recordedUDID)
+        for leftover in record.takeLeftovers() {
+            for desc in candidates where desc.responds(to: unregSel) {
+                desc.perform(unregSel, with: leftover)
+            }
+        }
 
         // Registering screen callbacks is what causes SimulatorKit to wire the
         // display pipeline to our client and populate `framebufferSurface`.
         for desc in candidates {
             try registerFrameCallbacks(desc: desc)
         }
+        record.write(Array(callbackUUIDs.values))
 
         if let best = pickBestDescriptor() {
             let surfSel = NSSelectorFromString("framebufferSurface")
@@ -224,8 +242,19 @@ actor FrameCapture {
         desc.registerScreenCallbacks(
             uuid: uuid,
             callbackQueue: queue,
-            frameCallback: { [self] in assumeIsolated { $0.captureFrame() } },
-            surfacesChangedCallback: { [self] in assumeIsolated { $0.captureFrame() } },
+            // why: serve-sim's `assumeIsolated` here trapped with "Incorrect actor executor
+            // assumption" in the 0.8.0 release build on macOS 15.7.7, while a build from Xcode 26.3
+            // passed on the same host. A task created here inherits the actor's isolation, so
+            // `captureFrame` runs as a job of the actor and nothing is checked. The noticed time is
+            // taken before the hop, so the wait for the actor does not move the frame on the grid.
+            frameCallback: { [self] in
+                let seen = DispatchTime.now().uptimeNanoseconds
+                Task { self.captureFrame(seenNanos: seen) }
+            },
+            surfacesChangedCallback: { [self] in
+                let seen = DispatchTime.now().uptimeNanoseconds
+                Task { self.captureFrame(seenNanos: seen) }
+            },
             propertiesChangedCallback: {}
         )
     }
@@ -261,7 +290,9 @@ actor FrameCapture {
 
     // MARK: - Frame capture
 
-    private func captureFrame(force: Bool = false) {
+    // why: `seenNanos` is the time the composite was noticed, before the copy below, because the
+    // copy takes 10-20 ms and varies, and the encode loop's grid judges the frame by when it appeared.
+    private func captureFrame(force: Bool = false, seenNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) {
         guard let desc = pickBestDescriptor() else { return }
 
         let surfSel = NSSelectorFromString("framebufferSurface")
@@ -275,9 +306,8 @@ actor FrameCapture {
         // see the `idleInterval` doc-comment for why that matters.
         let key = ObjectIdentifier(desc)
         let seed = IOSurfaceGetSeed(surface)
-        let seedChanged = lastSeeds[key] != seed
-        if frameCount > 0, !seedChanged, !force { return }
-        lastSeeds[key] = seed
+        let isNew = seedGate.notice(key: key, seed: seed, force: force)
+        if frameCount > 0, !isNew { return }
 
         let w = IOSurfaceGetWidth(surface)
         let h = IOSurfaceGetHeight(surface)
@@ -289,19 +319,9 @@ actor FrameCapture {
             print("[capture] Surface size changed: \(w)x\(h)")
         }
 
-        var pixelBuffer: Unmanaged<CVPixelBuffer>?
-        let status = CVPixelBufferCreateWithIOSurface(
-            kCFAllocatorDefault, surface,
-            [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary,
-            &pixelBuffer
-        )
-        guard status == kCVReturnSuccess, let pb = pixelBuffer?.takeRetainedValue() else { return }
-
         lastCaptureTime = .now
         frameCount += 1
-        let timestamp = CMTime(value: CMTimeValue(frameCount), timescale: 60)
-        guard let copy = photocopier.copy(pb) else { return }
-        onFrame?(copy, timestamp)
+        copyStage?.offer(Notice(surface: surface, seed: seed, seenNanos: seenNanos, force: force))
     }
 
     func getScreenSize() -> (width: Int, height: Int)? {
@@ -321,9 +341,11 @@ actor FrameCapture {
             }
         }
         callbackUUIDs.removeAll()
+        RegistrationRecord(deviceUDID: recordedUDID).release()
         descriptors.removeAll()
-        lastSeeds.removeAll()
-        onFrame = nil
+        seedGate.reset()
+        copyStage?.stop()
+        copyStage = nil
         frameCount = 0
         capturedWidth = 0
         capturedHeight = 0

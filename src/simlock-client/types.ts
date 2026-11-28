@@ -1,10 +1,6 @@
 /**
- * Public types for `simlock/client` and `simlock/admin` (ADR 0003 §10). Every type here is
- * `z.infer`red from a contract schema (`src/contract/operations.ts`, `schemas.ts`, `pushes.ts`)
- * rather than hand-declared, so a schema change is a compile-time type change here too, never a
- * silent drift. Nothing in this file imports from `src/core`, `src/daemon`, or `src/drivers` --
- * see `no-core-leak.test.ts`, which asserts the compiled `.d.ts` for these two entry points
- * never mentions a core-private type name.
+ * why: every type here is `z.infer`red from a contract schema rather than hand-declared, so a
+ * schema change is a compile-time change here, never a silent drift.
  */
 import type { z } from "zod";
 
@@ -13,8 +9,6 @@ import type { leaseProgressSchema } from "../contract/schemas.js";
 
 type OpInput<Name extends OperationName> = z.infer<(typeof OPERATIONS)[Name]["input"]>;
 type OpOutput<Name extends OperationName> = z.infer<(typeof OPERATIONS)[Name]["output"]>;
-
-// ---- agent-visible operations -------------------------------------------------------------
 
 export type CatalogGetInput = OpInput<"catalog.get">;
 export type CatalogGetOutput = OpOutput<"catalog.get">;
@@ -31,6 +25,8 @@ export type LeaseRenewInput = OpInput<"lease.renew">;
 export type LeaseRecord = OpOutput<"lease.renew">;
 export type LeaseReleaseInput = OpInput<"lease.release">;
 export type LeaseReleaseOutput = OpOutput<"lease.release">;
+export type LeaseReleaseRunInput = OpInput<"lease.release-run">;
+export type LeaseReleaseRunOutput = OpOutput<"lease.release-run">;
 export type LeaseListOutput = OpOutput<"lease.list">;
 export type DoctorRunInput = OpInput<"doctor.run">;
 export type DoctorReport = OpOutput<"doctor.run">;
@@ -44,8 +40,6 @@ export type RotateOutput = OpOutput<"device.rotate">;
 /** `{ exitCode }` -- the output itself arrived as `onOutput` chunks while the command ran
  * (ADR 0005 §19a). */
 export type ExecOutput = OpOutput<"device.exec">;
-
-// ---- admin-only operations ------------------------------------------------------------------
 
 export type LeaseReleaseAllOutput = OpOutput<"lease.release-all">;
 export type ListGetInput = OpInput<"list.get">;
@@ -74,9 +68,7 @@ export type TokenListOutput = OpOutput<"token.list">;
 export type TokenRevokeInput = OpInput<"token.revoke">;
 export type TokenRevokeOutput = OpOutput<"token.revoke">;
 
-// ---- fleet operations (ADR 0005 §23) ----------------------------------------------------------
-//
-// Declared on the admin client like every other admin row. A *worker* answers them as a fleet
+// why: Declared on the admin client like every other admin row. A *worker* answers them as a fleet
 // of one (ADR 0012): `worker.list` returns the worker itself, and drain, undrain and remove
 // answer `UNSUPPORTED_IN_WORKER_MODE`. They are not gated client-side: the daemon says what it
 // is, rather than the client guessing from a mode it was never told.
@@ -95,6 +87,8 @@ export type WorkerUpdateOutput = OpOutput<"worker.update">;
 export type AlertsTestInput = OpInput<"alerts.test">;
 export type AlertsTestOutput = OpOutput<"alerts.test">;
 
+export type SeedMakeInput = OpInput<"seed.make">;
+export type SeedMakeOutput = OpOutput<"seed.make">;
 export type ComponentInstallInput = OpInput<"component.install">;
 export type ComponentInstallOutput = OpOutput<"component.install">;
 export type ComponentListInput = OpInput<"component.list">;
@@ -119,6 +113,9 @@ export type ComponentInstallProgress = z.infer<
   (typeof PUSH_SCHEMAS)["component-progress"]
 >["progress"];
 
+/** One `seed-progress` push a running `makeSeed` call heard: the seed it is about and its stage. */
+export type SeedProgressUpdate = Omit<z.infer<(typeof PUSH_SCHEMAS)["seed-progress"]>, "requestId">;
+
 /**
  * One chunk of a running `device.exec` command's output. The `requestId` the push carries on
  * the wire is deliberately absent here: it is the wire's own correlation key, already consumed
@@ -133,7 +130,7 @@ export interface LeaseLostPush {
   readonly leaseId: string;
   readonly deviceId: string;
   /**
-   * Why the daemon ended this lease: `"expired"`, `"explicit"`, `"killed"`, or
+   * why: Why the daemon ended this lease: `"expired"`, `"explicit"`, `"killed"`, or
    * `"device-lost"`. Always server-reported -- ADR 0004 §3 removed the client-synthesized
    * `"daemon-connection-lost"`, because a dead connection ends no lease, and `"closed"` left
    * the daemon's own vocabulary with it. Not a closed enum on the wire, so kept as `string`
@@ -153,18 +150,20 @@ export interface DeviceRecoveredPush {
   readonly attempts: number;
 }
 
-// ---- connect options --------------------------------------------------------------------------
-
 /** ADR 0005 §19a: `onOutput` is to `exec` what `onProgress` is to `requestLease` -- the live
  * half of one call, delivered while it is still in flight. A caller that omits it still gets
  * the exit code; the output is simply not observed. */
 export interface ExecOptions {
   readonly onOutput?: (chunk: DeviceOutputChunk) => void;
-  /** ADR 0005 §19a: the command's process now exists on the machine that owns the device --
+  /** why: ADR 0005 §19a: the command's process now exists on the machine that owns the device --
    * fired once, after every failure that can happen before a process exists and before any
    * output. A transport chooses its response shape on this, which is why a gateway forwarding
    * the command relays it rather than inferring one. */
   readonly onStarted?: () => void;
+}
+
+export interface MakeSeedOptions {
+  readonly onProgress?: (update: SeedProgressUpdate) => void;
 }
 
 export interface InstallComponentOptions {
@@ -179,8 +178,8 @@ export interface InstallComponentOnWorkersOptions {
 }
 
 export interface RequestLeaseOptions {
-  /** ADR §10's one stateful client behaviour -- see `client.ts`'s `#requestLeaseWithAbort` for
-   * the four distinct behaviours this drives. */
+  /** why: aborting sends `lease.cancel` rather than just dropping the wait, so a queued request is
+   * withdrawn on the daemon instead of being granted later; an abort after the grant is ignored. */
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: LeaseProgress) => void;
 }

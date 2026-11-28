@@ -14,6 +14,7 @@ import {
   JsonLinesLogger,
   MemoryFilesystem,
   MemoryLogSink,
+  resolveDaemonSocketPath,
 } from "../ports/index.js";
 import { startDaemon, type StartDaemonOptions } from "./main.js";
 import type { DaemonServer } from "./server.js";
@@ -91,7 +92,7 @@ describe("startDaemon host load", () => {
     const directory = await mkdtemp(join(tmpdir(), "simlock-main-load-slow-"));
     temporaryDirectories.push(directory);
     const clock = new FakeClock(1_000);
-    const socketPath = join(directory, "daemon.sock");
+    const socketPath = resolveDaemonSocketPath(directory);
     const startPromise = startDaemon({
       clock,
       configOverrides: STANDALONE_OFF,
@@ -210,7 +211,7 @@ describe("startDaemon host load", () => {
   it("starts the sampler only after the daemon holds its socket", async () => {
     const directory = await mkdtemp(join(tmpdir(), "simlock-main-load-socket-"));
     temporaryDirectories.push(directory);
-    const socketPath = join(directory, "daemon.sock");
+    const socketPath = resolveDaemonSocketPath(directory);
     const socketAtRead: boolean[] = [];
     class WatchingProbe extends FakeHostLoadProbe {
       override read(): Promise<HostLoadCounters> {
@@ -250,7 +251,7 @@ describe("startDaemon host load", () => {
           deviceDataTables: fakeDeviceDataTables,
           filesystem: new SecretRefusingFilesystem(),
           hostLoadProbe,
-          socketPath: join(directory, "daemon.sock"),
+          socketPath: resolveDaemonSocketPath(directory),
           version: "1.2.3",
         } as StartDaemonOptions),
       ).rejects.toThrow("disk is read-only");
@@ -277,6 +278,8 @@ describe("startDaemon in gateway mode host load", () => {
 
   const statusOf = async (daemon: DaemonServer) =>
     (await daemon.dispatch("status.get", {}, operator)) as Record<string, unknown>;
+  // why: three times the 5 s the Windows probe gives its page-file query.
+  const FIRST_REAL_READING_MS = 15_000;
 
   it("a gateway started with a probe answers status.get with the gateway machine's load from it", async () => {
     const probe = new FakeHostLoadProbe(COUNTERS);
@@ -289,14 +292,36 @@ describe("startDaemon in gateway mode host load", () => {
   });
 
   it("a gateway started with no hostLoadProbe builds the production probe, the same factory a worker uses", async () => {
-    const { daemon } = await startGateway({});
+    const directory = await mkdtemp(join(tmpdir(), "simlock-main-gw-default-probe-"));
+    temporaryDirectories.push(directory);
+    const clock = new FakeClock(1_000);
+    // why: the gateway helper passes no probe by building none, and this test needs the daemon's own default.
+    const { started: daemon } = await startOnFreePort((port) =>
+      startDaemon({
+        clock,
+        configOverrides: { http: { enabled: true, host: "127.0.0.1", port } },
+        role: "gateway",
+        dataDirectory: directory,
+        drivers: [],
+        filesystem: new MemoryFilesystem(),
+        logger: new JsonLinesLogger({ clock, level: "debug", sink: new MemoryLogSink() }),
+        version: "1.2.3",
+      } as StartDaemonOptions),
+    );
+    runningDaemons.push(daemon);
 
+    // why: the first reading comes when the probe's slowest part ends: on Windows a PowerShell
+    // start, which the probe gives 5 s and then leaves memory out. Disk is the part every host's
+    // probe reads without a child process, so it is there whatever the query did.
     await expect
       .poll(
-        async () => ((await statusOf(daemon)).load as { memory?: { totalBytes: number } })?.memory,
+        async () => ((await statusOf(daemon)).load as { disk?: { totalBytes: number } })?.disk,
+        {
+          timeout: FIRST_REAL_READING_MS,
+        },
       )
       .toMatchObject({ totalBytes: expect.any(Number) });
-  });
+  }, 30_000);
 
   it("a gateway that lost the start race leaves no host load timer pending", async () => {
     const first = await startGateway({ hostLoadProbe: null });
@@ -457,7 +482,8 @@ describe("startDaemon memory pressure", () => {
         .poll(async () => (await statusOf(daemon)).capacity?.memoryPressure)
         .toEqual(expected);
     }
-  });
+    // why: the table starts one daemon per case, which took 22 s on the Windows runner against the 20 s default.
+  }, 90_000);
 });
 
 describe("startDaemon memory pressure hold", () => {

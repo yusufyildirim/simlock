@@ -72,7 +72,10 @@ export function config(
   stalledTransitionOverrides: Partial<Config["stalledTransition"]> = {},
 ): TestEngineConfig {
   return {
+    android: { virtualDevices: true },
     devices: { autoEnroll: false, deletedRetentionMs: 3_600_000 },
+    diskPressure: { freeBytesThreshold: 0 },
+    ios: { modes: ["slim", "full"], virtualDevices: true },
     health: {
       enabled: true,
       maxConcurrentRecoveries: 1,
@@ -106,6 +109,7 @@ export function config(
     warmPool: {
       enabled: true,
       maxConcurrentBoots: 1,
+      refillDelayMs: 0,
       reserveRunning: { android: 0, ios: 0 },
       targets: [],
       quarantine: {

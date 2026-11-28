@@ -43,11 +43,11 @@ export type HttpStatus =
  * validation, not-found on gateway-owned resources like lease requests). Thrown core errors
  * are mapped separately by `mapError` -- this class is for facts only the HTTP layer knows.
  *
- * `UNAUTHENTICATED`, `UNKNOWN_LEASE_REQUEST`, `REQUEST_NOT_CANCELLABLE`, and
+ * `UNKNOWN_LEASE_REQUEST`, `REQUEST_NOT_CANCELLABLE`, and
  * `REQUEST_CANCELLED` (below) are gateway-local codes with no row in the contract's closed
  * `SimlockErrorCode` union (`src/contract/errors.ts`) -- ADR §7's "a code the client does not
  * know wraps as `UNKNOWN_DAEMON_ERROR`" applies here: a typed client built against the contract
- * cannot narrow on any of these four today, only on the raw string inside
+ * cannot narrow on any of these three today, only on the raw string inside
  * `UNKNOWN_DAEMON_ERROR`'s `details`. See the known gaps in https://github.com/callstackincubator/simlock/blob/main/src/http/AGENTS.md.
  */
 export class HttpApiError extends Error {
@@ -78,7 +78,7 @@ export function badRequest(message: string): HttpApiError {
  * has no handler for). Reusing it here for a different resource at a different status (404)
  * meant a client branching on `error.code` alone could not tell "no such request id" from "no
  * such operation" -- ADR §7 makes codes contract, not message text (S8). `UNKNOWN_LEASE_REQUEST`
- * is outside the contract's closed union like `UNAUTHENTICATED`/`REQUEST_NOT_CANCELLABLE`/
+ * is outside the contract's closed union like `REQUEST_NOT_CANCELLABLE`/
  * `REQUEST_CANCELLED` below; see the known gaps in https://github.com/callstackincubator/simlock/blob/main/src/http/AGENTS.md. */
 export function unknownRequest(id: string): HttpApiError {
   return new HttpApiError(404, "UNKNOWN_LEASE_REQUEST", `Unknown lease request: ${id}`);
@@ -95,7 +95,7 @@ export function requestNotCancellable(
   return new HttpApiError(409, "REQUEST_NOT_CANCELLABLE", message, extra);
 }
 
-/** No core signal carries a better estimate; a fixed value is honest about that. */
+/** why: No core signal carries a better estimate; a fixed value is honest about that. */
 export const NO_CAPACITY_RETRY_AFTER_SECONDS = 5;
 
 export interface MappedError {
@@ -105,10 +105,8 @@ export interface MappedError {
   readonly extra?: Record<string, unknown>;
 }
 
-/** Looks a code up in `ERROR_TABLE`, defensively -- every code `classifyError` returns is a
- * real key by construction, except `DispatchError`'s (a runtime-supplied string, trusted but
- * not verified -- see `dispatcher.ts`); this is the one guard against that ever indexing to
- * `undefined` and throwing instead of degrading to `INTERNAL`. */
+/** why: `DispatchError`'s code is a runtime string, trusted but not verified, so a code missing
+ * from the table degrades to `INTERNAL` instead of indexing to `undefined` and throwing. */
 function tableEntry(code: SimlockErrorCode): (typeof ERROR_TABLE)[SimlockErrorCode] {
   return (
     (ERROR_TABLE as Record<string, (typeof ERROR_TABLE)[SimlockErrorCode]>)[code] ??
@@ -117,7 +115,7 @@ function tableEntry(code: SimlockErrorCode): (typeof ERROR_TABLE)[SimlockErrorCo
 }
 
 /**
- * Maps a thrown error to the response shape the issue's error table specifies. Never echoes
+ * why: Maps a thrown error to the response shape the issue's error table specifies. Never echoes
  * a stack trace; an error this function doesn't recognize collapses to 500 `INTERNAL` with a
  * generic message rather than leaking implementation detail into the response body.
  *
@@ -142,7 +140,7 @@ export function mapError(error: unknown): MappedError {
       ...(error.extra === undefined ? {} : { extra: error.extra }),
     };
   }
-  // Never sent over the wire (see `src/leasing/wait-queue.ts`) and has no `ERROR_TABLE` row of its own --
+  // why: Never sent over the wire (see `src/leasing/wait-queue.ts`) and has no `ERROR_TABLE` row of its own --
   // the tracker consumes it internally and turns it into a terminal request state, so this is
   // purely defensive: map it rather than falling through to a generic `INTERNAL` if that
   // invariant is ever wrong.
@@ -184,7 +182,6 @@ function libraryRefusal(error: unknown): HttpApiError | undefined {
     : undefined;
 }
 
-/** A `DispatchError` whose `details` are a plain object worth putting on the wire. */
 function isDetailsObject(error: unknown): error is DispatchError & {
   readonly details: Record<string, unknown>;
 } {
@@ -196,9 +193,10 @@ function isDetailsObject(error: unknown): error is DispatchError & {
   );
 }
 
-/** Writes `mapError`'s result as the standard `{"error":{...}}` body, plus `Retry-After` for NO_CAPACITY. */
 export function errorResponse(c: Context, error: unknown): Response {
   const mapped = mapError(error);
+  // why: the request log step reads the code here, so it never reads a body, which on a gateway may stream from a worker.
+  c.set("errorCode", mapped.code);
   const response = c.json(
     { error: { code: mapped.code, message: mapped.message, ...mapped.extra } },
     mapped.status,

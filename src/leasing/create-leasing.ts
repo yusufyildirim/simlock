@@ -14,6 +14,7 @@ import {
   type ModelPreferences,
   type Platform,
   type StartupRead,
+  type VirtualSpec,
 } from "../core/index.js";
 import { AcquisitionPlanner } from "./acquisition-planner.js";
 import { LeaseAcquisitionCoordinator } from "./lease-acquisition-coordinator.js";
@@ -34,6 +35,7 @@ import { emitLeaseRefusal } from "./lease-refusal.js";
 import { LeaseStartup } from "./lease-startup.js";
 import { PhysicalDeviceWatcher } from "./physical-device-watcher.js";
 import { type LeaseRequestOptions, WaitQueue } from "./wait-queue.js";
+import { errorMessage } from "../shared/index.js";
 
 export type LeasingConfig = Pick<Config, "health" | "lease">;
 
@@ -50,11 +52,11 @@ export interface LeasingOptions {
    */
   readonly logger?: Logger | undefined;
   readonly describeFailure?: ((error: unknown) => LeaseRequestFailure) | undefined;
-  /**
-   * The worker's default device mode per platform, built from config by the composition root
-   * (ADR 0007 §2). Omitted, or silent on a platform, means `"full"`.
-   */
   readonly defaultModes?: Readonly<Partial<Record<Platform, DeviceMode>>> | undefined;
+  /** why: the device modes the worker serves per platform, built from config by the composition root (ADR 0082 §2). Omitted, or silent on a platform, means every mode. */
+  readonly servedModes?: Readonly<Partial<Record<Platform, readonly DeviceMode[]>>> | undefined;
+  /** why: the worker's default image tag per platform, built from config by the composition root (ADR 0078 §1). */
+  readonly defaultImageTags?: Readonly<Partial<Record<Platform, string>>> | undefined;
   readonly modelPreferences?: ModelPreferences | undefined;
   /** why: not started on build: a health probe would shell out while startup convergence does. */
   readonly healthMonitor?: boolean | undefined;
@@ -95,12 +97,15 @@ export interface Leasing extends LeaseCommands, QueueControl, DeviceModeReader, 
    */
   dispose(): void;
   waitingRequests(): readonly WaitingRequest[];
+  /** why: the lease's resolution of a kind with downloads off, and a full spec whatever the worker serves, because one seed serves every mode (ADR 0090 §4). */
+  resolveSeedSpec(request: {
+    readonly platform: Platform;
+    readonly model: string;
+    readonly osVersion?: string;
+    readonly imageTag?: string;
+  }): Promise<VirtualSpec>;
 }
 
-/**
- * Composition root for the lease subsystem, built on top of `core` (ADR 0018 §2). Wires leasing's
- * parts together and returns the ports core declared as `corePorts`; the daemon connects them.
- */
 export function createLeasing(options: LeasingOptions): Leasing {
   const { core } = options;
   const { decisions, registry } = core;
@@ -154,8 +159,11 @@ export function createLeasing(options: LeasingOptions): Leasing {
     claims: core.claims,
     components: options.components,
     decisions,
+    defaultImageTags: options.defaultImageTags ?? {},
     defaultModes: options.defaultModes ?? {},
+    servedModes: options.servedModes ?? {},
     drivers: core.drivers,
+    endLease: (leaseId) => releaseCoordinator.release(leaseId, "explicit"),
     eventBus: options.eventBus,
     idGenerator: options.idGenerator,
     leases,
@@ -184,7 +192,7 @@ export function createLeasing(options: LeasingOptions): Leasing {
         }),
     lifecycle: leases,
     ...(options.logger === undefined ? {} : { logger: options.logger }),
-    // Called once a backgrounded reclaim has given up its claim; the warm pool can act on the
+    // why: Called once a backgrounded reclaim has given up its claim; the warm pool can act on the
     // device from this moment (see `Core#passWarmPool`).
     notifyAvailability: () => {
       acquisition.kick();
@@ -257,10 +265,17 @@ export function createLeasing(options: LeasingOptions): Leasing {
       request: DeviceRequest,
       requestOptions: LeaseRequestOptions,
     ): Promise<LeaseGrant> => acquisition.request(request, requestOptions),
+    hasRequest: (requesterId: string, idempotencyKey: string | undefined) =>
+      requests.hasRequest(requesterId, idempotencyKey),
     release: async (leaseId: string, reason: ClientReleaseReason) => {
       await releaseCoordinator.release(leaseId, reason);
     },
     releaseAll: async (reason: ClientReleaseReason) => releaseCoordinator.releaseAll(reason),
+    releaseRun: async (runId: string, ownerId: string | undefined) => {
+      // why: the run's waiting requests stop first, so a device a released lease frees is never granted to one of them.
+      const requestIds = await acquisition.cancelRun(runId, ownerId);
+      return { leaseIds: await releaseCoordinator.releaseRun(runId, ownerId), requestIds };
+    },
     renew: async (leaseId: string, ttlMs?: number): Promise<LeaseRecord> =>
       releaseCoordinator.renew(leaseId, ttlMs),
     expire: async (leaseId: string) => {
@@ -293,6 +308,7 @@ export function createLeasing(options: LeasingOptions): Leasing {
       return acquisition.physicalQueueDepth;
     },
     waitingRequests: () => requests.waiting(queue.places()),
+    resolveSeedSpec: (request) => acquisition.resolveSeedSpec(request),
     cancelPending: async (requesterId: string, platform?: Platform) =>
       acquisition.cancelPending(requesterId, platform),
     pendingRequestOwner: (requesterId: string, platform?: Platform) =>
@@ -302,5 +318,5 @@ export function createLeasing(options: LeasingOptions): Leasing {
 }
 
 function describeUnclassifiedFailure(error: unknown): LeaseRequestFailure {
-  return { code: "INTERNAL", message: error instanceof Error ? error.message : String(error) };
+  return { code: "INTERNAL", message: errorMessage(error) };
 }

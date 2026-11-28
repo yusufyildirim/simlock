@@ -1,12 +1,7 @@
-/**
- * The typed client's wire layer (ADR 0003 §10). One connection, one frame-id space, no
- * reconnect and no retry -- see the module comment on `client.ts` for the policy this
- * implements. This file owns only framing, push routing, and connection-death handling; every
- * typed method surface lives in `client.ts`.
- */
 import type { IpcConnection } from "../ports/index.js";
 import {
   fromWireError,
+  isSimlockError,
   mapLegacyProtocolMismatch,
   normalizeProtocolVersion,
   PROTOCOL_VERSION_RANGE,
@@ -18,12 +13,14 @@ import {
   type Role,
 } from "../contract/index.js";
 import { parseDaemonResponse, serializeFrame } from "../daemon-protocol/index.js";
-import type { ComponentInstallProgress, DeviceOutputChunk, LeaseProgress } from "./types.js";
+import type {
+  ComponentInstallProgress,
+  DeviceOutputChunk,
+  LeaseProgress,
+  SeedProgressUpdate,
+} from "./types.js";
+import { errorMessage } from "../shared/index.js";
 
-/** The one legacy code a protocol-2 daemon answers `hello` with. There is no live protocol-2
- * daemon left in this repository to negotiate against, so this constant documents the historical
- * fact ADR §6's compatibility note depends on rather than something exercised against a real
- * peer. */
 const LEGACY_MISMATCH_CODE = "PROTOCOL_VERSION_MISMATCH";
 
 // why: the largest real daemon reply is a usage ledger of 100,000 entries, about 54 MB with every field set; this leaves it room.
@@ -39,25 +36,18 @@ export interface HelloResult {
   readonly daemonProtocolRange: ProtocolRange;
   readonly daemonVersion: string;
   readonly role: Role;
-  /** ADR §4: the connection's resolved, fixed-for-its-lifetime principal -- see
-   * `helloReplySchema`'s comment. */
   readonly principal: string;
 }
 
-/** The request-scoped pushes one call listens for, each routed to it by frame id. */
 export interface CallHooks {
   readonly onProgress?: ((progress: LeaseProgress) => void) | undefined;
-  /** ADR 0005 §19a's `output` push, routed exactly like `progress`: by frame id, to the call
-   * that is still waiting on it. */
   readonly onOutput?: ((chunk: DeviceOutputChunk) => void) | undefined;
-  /** ADR 0005 §19a's `started` push, routed by frame id like `output`. Fires once, between the
-   * spawn and the first chunk; a call that never sees it simply never had a process. */
   readonly onStarted?: (() => void) | undefined;
-  /** ADR 0010 §6's `component-progress` push, routed by frame id like `progress`. `workerId` is
-   * set when a gateway relays the update from one of its workers (§7). */
   readonly onComponentProgress?:
     | ((progress: ComponentInstallProgress, workerId: string | undefined) => void)
     | undefined;
+  /** why: the `seed-progress` push, routed by frame id like `progress`. */
+  readonly onSeedProgress?: ((update: SeedProgressUpdate) => void) | undefined;
   readonly onRelayHead?: ((head: RelayHead) => void) | undefined;
   readonly onRelayInvalid?: (() => void) | undefined;
 }
@@ -88,10 +78,8 @@ export type LeaseScopedPush =
     };
 
 /**
- * Everything below `client.ts`'s typed method surface: frame ids, pending-call bookkeeping,
- * push routing and de-duplication, and connection-death fan-out. Deliberately has no idea what
- * a "lease" or a "grant" is beyond the push correlation keys the contract declares -- that
- * vocabulary lives in `client.ts`.
+ * why: knows nothing of a "lease" or a "grant" beyond the push correlation keys the contract
+ * declares, so the typed client above it owns that vocabulary.
  */
 export class SimlockWire {
   readonly #connection: IpcConnection;
@@ -107,14 +95,14 @@ export class SimlockWire {
    * "never fires onLeaseLost for a release the same client asked for") is the daemon's job,
    * not this class's: `DaemonServer` marks the lease id in its own per-connection
    * `selfInitiatedReleases` set right before dispatching `lease.release`/`lease.release-all`
-   * and clears it in a `finally` regardless of outcome (`daemon/server.ts`;
+   * and clears it in a `finally` regardless of outcome (`daemon/server-requests.ts`;
    * `daemon/server-pushes.ts`'s `notifyLeaseLost` reads it), so the push is never sent to the
    * releasing connection in the first place. Mirroring that bookkeeping here too was redundant
    * on a successful release and actively harmful on a failed one: marked before the call and
    * never rolled back, it permanently muted the real `lease-lost` push that arrives when the
    * lease later expires for real. */
   readonly #deliveredLeaseLost = new Set<string>();
-  /** Last lease-scoped health kind delivered per lease id, so `device-unhealthy` and
+  /** why: Last lease-scoped health kind delivered per lease id, so `device-unhealthy` and
    * `device-recovered` toggle: delivering one clears the other's suppression, so an
    * unhealthy → recovered → unhealthy cycle (a real second crash) delivers all three, while a
    * duplicate push of the *same* state in a row (the owner-routed fan-out re-delivering one
@@ -130,9 +118,17 @@ export class SimlockWire {
     this.#connection = connection;
     this.#maxLineChars = maxLineChars;
     connection.onData((chunk) => this.#read(chunk));
-    connection.onError(() =>
+    // why: a connection that knows why it ended (a remote session closed for a revoked token) hands the wire that typed error to reject the calls with.
+    connection.onError((error) =>
       this.#die(
-        new SimlockError("DAEMON_CONNECTION_LOST", "transport", "Daemon connection is closed", {}),
+        isSimlockError(error)
+          ? error
+          : new SimlockError(
+              "DAEMON_CONNECTION_LOST",
+              "transport",
+              "Daemon connection is closed",
+              {},
+            ),
       ),
     );
     connection.onClose(() =>
@@ -147,7 +143,7 @@ export class SimlockWire {
     }
   }
 
-  /** Sends `hello` and returns its reply, or throws the contract's typed mismatch/auth error.
+  /** why: Sends `hello` and returns its reply, or throws the contract's typed mismatch/auth error.
    * Called exactly once, before any other frame -- see `client.ts`'s `connect*` functions. */
   async hello(options: HelloOptions): Promise<HelloResult> {
     let raw: unknown;
@@ -186,12 +182,7 @@ export class SimlockWire {
 
   #toHelloError(error: unknown): AnySimlockError {
     if (!(error instanceof WireCallError)) {
-      return new SimlockError(
-        "DAEMON_CONNECTION_LOST",
-        "transport",
-        error instanceof Error ? error.message : String(error),
-        {},
-      );
+      return new SimlockError("DAEMON_CONNECTION_LOST", "transport", errorMessage(error), {});
     }
     if (error.code === LEGACY_MISMATCH_CODE) {
       return mapLegacyProtocolMismatch(PROTOCOL_VERSION_RANGE, error.message);
@@ -212,9 +203,8 @@ export class SimlockWire {
     return fromWireError(error.code, error.message, error.details);
   }
 
-  /** One request/response round trip for an already role/shape-agnostic operation name.
-   * `client.ts` is responsible for input/output schema validation; this only moves bytes and
-   * correlates frame ids. */
+  /** why: role- and shape-agnostic: the typed client validates input and output, so this only
+   * moves bytes and correlates frame ids. */
   call(type: string, payload: unknown, hooks: CallHooks = {}): Promise<unknown> {
     return this.#send(type, payload, hooks);
   }
@@ -229,7 +219,6 @@ export class SimlockWire {
     return () => this.#eventListeners.delete(listener);
   }
 
-  /** Fires exactly once, when this connection dies (socket close/error, or `close()`). */
   onDeath(listener: (error: AnySimlockError) => void): () => void {
     this.#closeListeners.add(listener);
     return () => this.#closeListeners.delete(listener);
@@ -338,9 +327,6 @@ export class SimlockWire {
       case "output": {
         const parsed = PUSH_SCHEMAS.output.safeParse(payload);
         if (!parsed.success) return;
-        // Same routing as `progress` directly above, deliberately: both are request-scoped, and
-        // a chunk for a call that already settled (or was never this connection's) is dropped
-        // rather than surfaced anywhere -- ADR 0003 §8's rule for ids no longer tracked.
         const requestId = parsed.data.requestId;
         const id = typeof requestId === "number" ? requestId : Number(requestId);
         const pending = this.#pending.get(id);
@@ -350,8 +336,6 @@ export class SimlockWire {
       case "started": {
         const parsed = PUSH_SCHEMAS.started.safeParse(payload);
         if (!parsed.success) return;
-        // Same routing as `output` above: request-scoped, by frame id, dropped for a call that
-        // already settled or was never this connection's (ADR 0003 §8).
         const requestId = parsed.data.requestId;
         const id = typeof requestId === "number" ? requestId : Number(requestId);
         this.#pending.get(id)?.onStarted?.();
@@ -360,11 +344,20 @@ export class SimlockWire {
       case "component-progress": {
         const parsed = PUSH_SCHEMAS["component-progress"].safeParse(payload);
         if (!parsed.success) return;
-        // Same routing as `progress`: request-scoped, by frame id, dropped for a call that
-        // already settled or was never this connection's (ADR 0003 §8).
         const requestId = parsed.data.requestId;
         const id = typeof requestId === "number" ? requestId : Number(requestId);
         this.#pending.get(id)?.onComponentProgress?.(parsed.data.progress, parsed.data.workerId);
+        return;
+      }
+      case "seed-progress": {
+        const parsed = PUSH_SCHEMAS["seed-progress"].safeParse(payload);
+        if (!parsed.success) return;
+        const requestId = parsed.data.requestId;
+        const id = typeof requestId === "number" ? requestId : Number(requestId);
+        this.#pending.get(id)?.onSeedProgress?.({
+          kind: parsed.data.kind,
+          progress: parsed.data.progress,
+        });
         return;
       }
       case "relay-head": {
@@ -441,9 +434,8 @@ export class SimlockWire {
   }
 }
 
-/** Internal wire-level rejection: `{code, message, details}` straight off the wire, not yet
- * mapped through the contract's error table. `client.ts`/`hello()` do that mapping -- kept
- * separate from `SimlockError` so a mid-mapping bug cannot masquerade as a real contract error. */
+/** why: kept apart from `SimlockError` until it is mapped through the contract's error table, so a
+ * mid-mapping bug cannot masquerade as a real contract error. */
 export class WireCallError extends Error {
   constructor(
     readonly code: string,

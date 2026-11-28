@@ -18,8 +18,8 @@ import type {
   ProcessRunner,
 } from "../../../ports/index.js";
 import { familyOfRuntimeId, type RuntimeFamily } from "../runtime-family.js";
-import { iosRuntimeVersionFromId } from "../runtime-version.js";
 import { stopProgram } from "../screen-capture.js";
+import { errorMessage } from "../../../shared/index.js";
 
 export interface IosDeviceInputOptions {
   readonly command: string;
@@ -64,15 +64,7 @@ export function createIosDeviceInput(options: IosDeviceInputOptions): DeviceInpu
         await stopProgram(child, options.clock);
         throw error;
       }
-      const family = deviceFamily(device);
-      return new IosDeviceInput(
-        options,
-        device.deviceId,
-        child,
-        size,
-        { family, keys: keysAvailable(family, device) },
-        sizes,
-      );
+      return new IosDeviceInput(options, device.deviceId, child, size, deviceFamily(device), sizes);
     },
   };
 }
@@ -94,15 +86,6 @@ function runtimeIdOf(device: VirtualDriverDevice): string {
 // why: a runtime that cannot be read is an iPhone's: the input then behaves as it did before tvOS.
 function deviceFamily(device: VirtualDriverDevice): RuntimeFamily {
   return familyOfRuntimeId(runtimeIdOf(device)) ?? "iOS";
-}
-
-// why: the iOS 27 guest ignores injected keys (F21), so keys are dropped there; a runtime that cannot
-// be read is treated the same, because a key that does nothing is worse than a key refused. The tvOS
-// guest takes them: they are its remote.
-function keysAvailable(family: RuntimeFamily, device: VirtualDriverDevice): boolean {
-  if (family === "tvOS") return true;
-  const version = iosRuntimeVersionFromId(runtimeIdOf(device));
-  return version !== undefined && version[0] < 27;
 }
 
 async function firstSize(
@@ -178,8 +161,10 @@ function within<T>(milliseconds: number, clock: Clock, work: Promise<T>): Promis
 
 // why: the helper reads serve-sim's JSON for each tag; JSON leaves out a scroll position the client
 // sent none of, so the helper scrolls under the centre.
-function frameOfMessage(message: Exclude<InputMessage, { kind: "button" }>): Uint8Array {
+function frameOfMessage(message: InputMessage): Uint8Array {
   switch (message.kind) {
+    case "button":
+      return frameOf(INPUT_TAG.button, { button: message.button });
     case "touch":
       return frameOf(INPUT_TAG.touch, { type: message.type, x: message.x, y: message.y });
     case "scroll":
@@ -205,7 +190,6 @@ class IosDeviceInput implements DeviceInput {
   readonly #udid: string;
   readonly #child: BytePipeProcess;
   #config: InputScreenConfig;
-  readonly #keys: boolean;
   readonly #family: RuntimeFamily;
   readonly #configListeners = new Set<(config: InputScreenConfig) => void>();
   readonly #failedListeners = new Set<(error: Error) => void>();
@@ -216,12 +200,11 @@ class IosDeviceInput implements DeviceInput {
     udid: string,
     child: BytePipeProcess,
     size: InputScreenConfig,
-    { family, keys }: { readonly family: RuntimeFamily; readonly keys: boolean },
+    family: RuntimeFamily,
     sizes: AsyncGenerator<InputScreenConfig>,
   ) {
-    this.#keys = keys;
     this.#family = family;
-    this.#config = this.#withKeys(size);
+    this.#config = size;
     void this.#follow(sizes);
     void child.exited.then((exit) => {
       this.#fail(new Error(`The input helper ${describeExit(exit)}`));
@@ -231,16 +214,12 @@ class IosDeviceInput implements DeviceInput {
     this.#child = child;
   }
 
-  #withKeys(size: InputScreenConfig): InputScreenConfig {
-    return this.#keys ? size : { ...size, keyboardUnavailable: true };
-  }
-
   // why: a foldable's helper sends a size again when the panel in use changes; a size equal to the
   // one held is no change, and the listeners hear only changes.
   async #follow(sizes: AsyncGenerator<InputScreenConfig>): Promise<void> {
     for await (const size of sizes) {
       if (size.width === this.#config.width && size.height === this.#config.height) continue;
-      this.#config = this.#withKeys(size);
+      this.#config = size;
       for (const listener of this.#configListeners) listener(this.#config);
     }
   }
@@ -248,13 +227,15 @@ class IosDeviceInput implements DeviceInput {
   send(message: InputMessage): Promise<void> {
     if (message.kind === "button") {
       if (message.button === "home") this.#home();
-      if (message.button === "back" && this.#family === "tvOS") return this.#menu();
-      return Promise.resolve();
+      if (this.#family === "tvOS") {
+        if (message.button === "back") return this.#menu();
+        return Promise.resolve();
+      }
+      if (message.button !== "app_switcher" && message.button !== "lock") return Promise.resolve();
     }
     // why: an Apple TV has no touch surface and does not rotate; a tap reaches its guest as a press
     // that leaves the app on screen, so only keys go to it.
     if (this.#family === "tvOS" && message.kind !== "key") return Promise.resolve();
-    if (message.kind === "key" && !this.#keys) return Promise.resolve();
     return this.#write(frameOfMessage(message));
   }
 
@@ -265,16 +246,14 @@ class IosDeviceInput implements DeviceInput {
 
   #write(frame: Uint8Array): Promise<void> {
     return this.#child.writeStdin(frame).catch((error: unknown) => {
-      const failure = new Error(
-        `The input helper stopped taking input: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const failure = new Error(`The input helper stopped taking input: ${errorMessage(error)}`);
       this.#fail(failure);
       throw failure;
     });
   }
 
-  // why: Xcode 26 and later silently drop the HID home-button press, so Home brings the home app
-  // forward the way serve-sim does; the app switcher and Lock have no such way and are dropped.
+  // why: Home keeps one owner, this launch of the family's home app; the helper presses Home only as
+  // part of the app switcher (ADR 0085 section 3), which an Apple TV does not get.
   #home(): void {
     const { deviceSet, logger, processRunner } = this.#options;
     const args = [

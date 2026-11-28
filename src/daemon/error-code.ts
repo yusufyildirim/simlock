@@ -1,23 +1,8 @@
 /**
- * The single place that turns a thrown core/daemon error into a `SimlockErrorCode`. ADR 0003
- * §7: "CLI exit codes and HTTP status codes are columns of the same error table, not second
- * mappings." Both transports -- `DaemonServer`'s socket frame handling (`errorCode` in
- * `server.ts`) and the HTTP gateway (`mapError` in `../http/errors.ts`) -- call `classifyError`
- * to get the *code*, then read whichever column they need (`cliExitCode`/`httpStatus`) off
- * `ERROR_TABLE` themselves. Before this module existed, each transport hand-wrote its own
- * `instanceof` chain for these errors and the two silently drifted (see the ADR 0003-09 review,
- * finding B5): `InsufficientDiskSpaceError`, `LicenseNotAcceptedError`, `StartupFailedError`,
- * `DoctorUnavailableError`, and `NukeUnavailableError` all mapped correctly over the socket but
- * fell through to `INTERNAL` over HTTP. Adding a new core error now means adding one branch
- * here, not one in each transport.
- *
- * `DispatchError`'s own `code` is used verbatim (trusted by construction -- see `dispatcher.ts`,
- * every call site passes a real `SimlockErrorCode`) rather than re-classified, since it is
- * already the shared dispatcher's own protocol-shaped rejection.
- *
- * Deliberately excludes anything that is socket-framing-specific (`ProtocolError`, thrown only
- * while parsing a request frame before a `Session` exists -- it never reaches the shared
- * dispatcher, so it never reaches HTTP either) -- that stays local to `server.ts`.
+ * why: both transports classify a thrown error here and read their own column off
+ * `ERROR_TABLE`, so a core error maps the same over the socket and over HTTP; per-transport
+ * `instanceof` chains drifted apart before. `ProtocolError` is left out: it is thrown only while
+ * parsing a frame before a `Session` exists, so it never reaches HTTP.
  */
 import {
   BaselineMismatchError,
@@ -32,6 +17,7 @@ import {
   NoDriverError,
   PassthroughRefusedError,
   RuntimeMissingError,
+  SeedSettlerStoppedError,
   UnknownBaselineError,
   UnknownLeaseError,
   UnknownModelError,
@@ -45,6 +31,7 @@ import {
   IdempotencyConflictError,
   LeaseIdTakenError,
   LeaseRequestForbiddenError,
+  ModeUnavailableError,
   NoCapacityError,
   ProvisionFailedError,
   QueueTimeoutError,
@@ -57,7 +44,7 @@ import { DispatchError, DoctorUnavailableError, NukeUnavailableError } from "./d
 import { AdminAuthenticationFailedError } from "../auth/index.js";
 
 /**
- * Thrown to a request parked on startup readiness (ADR §2 step 4's `awaitReady`) when
+ * why: Thrown to a request parked on startup readiness (ADR §2 step 4's `awaitReady`) when
  * convergence rejected. Lives here (not `server.ts`) so both transports can recognize it:
  * `DaemonServer#awaitReady` throws it directly into the shared dispatcher's `dispatch()`, which
  * neither socket nor HTTP request handling wraps -- so an HTTP route can catch this exact class
@@ -71,7 +58,7 @@ export class StartupFailedError extends Error {
 }
 
 /**
- * Classifies a thrown error into the contract's closed `SimlockErrorCode` set. Every branch
+ * why: Classifies a thrown error into the contract's closed `SimlockErrorCode` set. Every branch
  * here has a matching row in `ERROR_TABLE` (`src/contract/errors.ts`) by construction; a caller
  * that needs a transport-specific column (HTTP status, CLI exit code) looks the returned code
  * up in that table itself rather than this function guessing a transport's own representation.
@@ -84,10 +71,8 @@ export class StartupFailedError extends Error {
  */
 // fallow-ignore-next-line complexity -- one exhaustive classifier is the point (ADR §7).
 export function classifyError(error: unknown): SimlockErrorCode | undefined {
-  // `DispatchError` is `Dispatcher`'s own protocol-shaped rejection (bad input, role/authorize
-  // failure, unknown operation, a rejected credential) -- its `code` is already a
-  // `SimlockErrorCode` by construction (see `dispatcher.ts`), so it is used verbatim rather than
-  // re-derived.
+  // why: a `DispatchError` carries a `SimlockErrorCode` by construction, so its code is used
+  // verbatim rather than re-derived.
   if (error instanceof DispatchError) {
     return error.code as SimlockErrorCode;
   }
@@ -108,7 +93,7 @@ export function classifyError(error: unknown): SimlockErrorCode | undefined {
   if (error instanceof LeaseRequestForbiddenError) {
     return "FORBIDDEN";
   }
-  // The gateway's own admission refusal (`FleetLeaseCoordinator#admit`) is a plain
+  // why: The gateway's own admission refusal (`FleetLeaseCoordinator#admit`) is a plain
   // `DispatchError("NO_CAPACITY", ...)`, not a distinct class -- caught by the `DispatchError`
   // branch above (H9, round 2 review). Before this it was its own class in
   // `src/gateway/fleet-coordinator.ts`, imported here so `src/daemon` -- every worker-mode
@@ -146,6 +131,9 @@ export function classifyError(error: unknown): SimlockErrorCode | undefined {
   if (error instanceof UnknownModelError) {
     return "UNKNOWN_MODEL";
   }
+  if (error instanceof ModeUnavailableError) {
+    return "MODE_UNAVAILABLE";
+  }
   if (error instanceof UnknownBaselineError) {
     return "UNKNOWN_BASELINE";
   }
@@ -155,7 +143,7 @@ export function classifyError(error: unknown): SimlockErrorCode | undefined {
   if (error instanceof BaselineStaleError) {
     return "BASELINE_STALE";
   }
-  // A request option the platform's driver does not have: the request itself is wrong, and
+  // why: A request option the platform's driver does not have: the request itself is wrong, and
   // asking again unchanged can never succeed.
   if (error instanceof UnsupportedRequestOptionError || error instanceof BadDeviceRequestError) {
     return "BAD_REQUEST";
@@ -169,13 +157,11 @@ export function classifyError(error: unknown): SimlockErrorCode | undefined {
   if (error instanceof ComponentInstallTimeoutError) {
     return "DOWNLOAD_TIMEOUT";
   }
-  // A component install still open when the daemon stopped (ADR 0010 §6): running it again,
+  // why: A component install still open when the daemon stopped (ADR 0010 §6): running it again,
   // against the restarted daemon, is the recovery.
-  if (error instanceof ComponentInstallerClosedError) {
+  if (error instanceof ComponentInstallerClosedError || error instanceof SeedSettlerStoppedError) {
     return "DAEMON_STOPPING";
   }
-  // ADR 0010 §8's refused removals. `COMPONENT_IN_USE` carries its counts as details, so the
-  // dispatcher's `component.remove` handler raises it as a `DispatchError` (above).
   if (error instanceof ComponentNotOwnedError) {
     return "COMPONENT_NOT_OWNED";
   }
@@ -194,7 +180,7 @@ export function classifyError(error: unknown): SimlockErrorCode | undefined {
   if (error instanceof NukeUnavailableError) {
     return "NUKE_UNAVAILABLE";
   }
-  // `device.exec`'s timeout path (`Dispatcher#awaitExec`) swallows this one before it can
+  // why: `device.exec`'s timeout path (`Dispatcher#awaitExec`) swallows this one before it can
   // reach here -- once the kill is issued, `EXEC_TIMEOUT` is the authoritative answer, not a
   // race with this rejection. What lands here is the other case: a command that exited on its
   // own while a chunk's delivery to a stalled consumer was still outstanding. There is no more
@@ -212,7 +198,7 @@ function isErrorCode(code: string): code is SimlockErrorCode {
 }
 
 /**
- * What a failed lease request stores: the code `classifyError` gives the failure, and its
+ * why: What a failed lease request stores: the code `classifyError` gives the failure, and its
  * message -- except for a failure nothing classifies, which stores `INTERNAL` with a generic
  * message. A stored message is replayed to every frontend, the HTTP one included, which never
  * shows an unclassified error's own text (see `mapError`), so it is never stored either.

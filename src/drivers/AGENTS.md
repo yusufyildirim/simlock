@@ -8,7 +8,7 @@ Flows: [device selection](../../docs/internal/flows/device-selection.md), [Andro
 What core may assume of a driver (`core/driver.ts` `Driver`):
 
 - `resolveSpec` never downloads: it throws `RuntimeMissingError` with `component` when a download could fix it.
-- `componentOf(spec)` names the component a device runs on, as `listComponents` names it: two runtimes of one platform can share a version (iOS 27.0 and tvOS 27.0, ADR 0076).
+- `componentOf(spec)` names the component a device runs on, as `listComponents` names it: two runtimes of one platform can share a version (iOS 27.0 and tvOS 27.0, ADR 0097).
 - Core calls `reclaim` for a physical device only. A virtual device is destroyed when its lease ends, and both drivers throw on its `reclaim`.
 - A source (ADR 0061) is never leased; a seed is copied into every virtual device.
 - Only core's `ComponentInstaller` installs or removes a component.
@@ -19,10 +19,17 @@ What both drivers keep:
 - **Scope every command to the root.** Ownership is membership in the root, never a name prefix. iOS only: under `drivers.ios.deviceSet: "default"` (ADR 0048) simulators stay in Xcode's set with no owned root, and a device is this instance's only when its durable mark names the instance id.
 - **Opaque to core.** `address`, `driverData`, `deviceRoot`, `drivers.<platform>.*` and the keys a driver's definition file declares under `ios.*` or `android.*` are carried unread.
 - A driver's `DeviceDataTable` is built without a driver instance, so a device loads where its driver is refused; `productionDeviceDataTables` (`daemon/driver-discovery.ts`) passes both tables on every host.
-- A driver imports only core and ports: never the bus, the contract, leasing, the gateway or the daemon. No lint rule holds this.
+- A driver imports only core, ports and `shared`: never the bus, the contract, leasing, the gateway or the daemon. No lint rule holds this.
 - **Facts reach the bus through callbacks.** `daemon/driver-discovery.ts` bridges a driver's constructor callbacks to an event or to the logger.
 - **Prerequisites** (`iosPrerequisites`, `androidPrerequisites`) are no `Driver` method: they are built even when the driver did not start, and only `doctor` runs them.
 - **Passthrough.** The driver owns the scoping flags and the refused verbs (`PassthroughRefusedError`). With a device (`device.exec`) it also fills the lease's device in and refuses a command naming another, through `other-device-refusal.ts` (ADR 0047). `hasTerminal: false` means `device.exec`: refuse what needs a tty.
+
+iOS families (ADR 0097), kept here because the iOS manual is full:
+
+- The iOS driver serves iOS and tvOS simulators (Apple TV). `ios/runtime-family.ts` alone reads a fact's family: a model's from its name (`Apple TV …`), a runtime's from simctl's `platform`, an image's from its `platformIdentifier`, a component's from its `tvOS-` prefix, a device's from its runtime identifier. A runtime of another family is not listed.
+- A model pairs only with runtimes of its family. `osVersion` stays bare; `defaultRuntime` is the newest iOS runtime.
+- A tvOS component is `tvOS-<version>` (`tvOS-latest`, `tvOS-27`) and installs with `xcodebuild -downloadPlatform tvOS`; an iOS component is the bare version.
+- tvOS is never slimmed and gets no slim advisory.
 
 ## Known gaps
 
@@ -34,3 +41,4 @@ What both drivers keep:
   before destroying. A restart re-proves everything.
 - **Physical devices have no accident boundary.** Any host tool sees them; an app another agent
   installs is uninstalled on reclaim. Re-enrol (`simlock device add`) after a deliberate install.
+- **The iOS volume step is not proven on an Apple TV.** Its `notifyutil` call exits 0 on tvOS 27.0; whether the guest goes silent was not checked.

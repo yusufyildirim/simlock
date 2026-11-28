@@ -15,7 +15,6 @@ const REQUEST = {
   platform: "ios" as const,
 };
 
-/** A worker that takes requests, with one catalog entry. */
 function view(id: string, entry: CatalogEntry = IOS, overrides: Partial<WorkerView> = {}) {
   return {
     capacity: statusFixture().capacity,
@@ -132,6 +131,19 @@ describe("assess", () => {
     );
   });
 
+  it("row 5: when only a worker that does not take requests serves the named mode, says NO_CAPACITY, never MODE_UNAVAILABLE", () => {
+    const slimOnly = view("wrk_a", { ...IOS, modes: ["slim"] });
+    const fullAway = view("wrk_b", { ...IOS, modes: ["full"] }, { connection: "disconnected" });
+    const fullDrained = view("wrk_c", { ...IOS, modes: ["full"] }, { drained: true });
+
+    for (const away of [fullAway, fullDrained]) {
+      expect(rejectionOf([slimOnly, away], { ...REQUEST, mode: "full" })).toMatchObject({
+        code: "NO_CAPACITY",
+        reason: "no-worker",
+      });
+    }
+  });
+
   it("row 6: a worker that takes requests and can serve it makes the request route-or-wait, busy or not", () => {
     const capacity = statusFixture().capacity;
     const busy = view("wrk_a", IOS, {
@@ -139,6 +151,16 @@ describe("assess", () => {
     });
 
     expect(assess(REQUEST, [busy]).kind).toBe("route-or-wait");
+  });
+
+  it("answers a tagless Android request the same on a worker with a default image tag and on one without", () => {
+    const pixel: CatalogEntry = { models: ["Pixel 9"], platform: "android", runtimes: ["36"] };
+    const request = { model: "Pixel 9", platform: "android" as const };
+
+    expect(
+      assess(request, [view("wrk_a", { ...pixel, defaultImageTag: "google_apis_playstore" })]),
+    ).toEqual(assess(request, [view("wrk_a", pixel)]));
+    expect(assess(request, [view("wrk_a", pixel)]).kind).toBe("route-or-wait");
   });
 
   it("says NO_CAPACITY, never UNKNOWN_MODEL, when the only worker connected for the first time and its catalog has not arrived", () => {
@@ -169,13 +191,40 @@ describe("assess", () => {
     });
   });
 
-  it("judges a request on the other workers when one has no catalog at all", () => {
-    const { catalog: _catalog, ...unread } = view("wrk_a", IOS, { catalogReadAt: undefined });
+  it("judges a request on the other workers when the one with no catalog is drained", () => {
+    const { catalog: _catalog, ...unread } = view("wrk_a", IOS, {
+      catalogReadAt: undefined,
+      drained: true,
+    });
 
     expect(assess(REQUEST, [unread, view("wrk_b")])).toEqual({ kind: "route-or-wait" });
     expect(rejectionOf([unread, view("wrk_b")], { ...REQUEST, model: "iPhone 99" }).code).toBe(
       "UNKNOWN_MODEL",
     );
+  });
+
+  it("makes a request wait, not fail UNKNOWN_MODEL, NO_DRIVER or RUNTIME_MISSING, while a connected worker's catalog is not read yet", () => {
+    // why: the view `WorkerRegistry.connected` builds for a worker the gateway never read, as after a gateway restart, until the link's first full refresh.
+    const unread: WorkerView = {
+      connection: "connected",
+      drained: false,
+      id: "wrk_a",
+      lastSeenAt: 1,
+    };
+    const other = view("wrk_b", { models: ["iPhone 16"], platform: "ios", runtimes: ["26.0"] });
+    const views = [unread, other];
+
+    expect(assess(REQUEST, views)).toEqual({ kind: "route-or-wait" });
+    expect(assess({ model: "Pixel 9", platform: "android" }, views)).toEqual({
+      kind: "route-or-wait",
+    });
+    expect(assess({ ...REQUEST, model: "iPhone 16", osVersion: "27.0" }, views)).toEqual({
+      kind: "route-or-wait",
+    });
+    expect(assess({ ...REQUEST, requires: ["agent-device"] }, views)).toEqual({
+      kind: "route-or-wait",
+    });
+    expect(assess({ ...REQUEST, except: ["photos"] }, views)).toEqual({ kind: "route-or-wait" });
   });
 
   it("makes a request only a starting worker can serve wait, though another worker takes requests but lists no such model", () => {

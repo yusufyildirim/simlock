@@ -49,7 +49,7 @@ unless the maintainer explicitly authorizes its amendment. See
 9. **A module keeps its surface.** A new component that is a directory
    exposes what others use from its `index.ts`, nothing outside reaches past
    it (architecture rule 14), a host wires it through one factory
-   (architecture rule 18), and a new module under `src/` gets its manual and
+   (architecture rule 18, unless it imports nothing and no host wires it), and a new module under `src/` gets its manual and
    a row in `docs/internal/ARCHITECTURE.md` (documentation rule 7).
 10. **Fallow stays green.** A new file that nothing imports statically — an
    entry point, a dynamically loaded module, a config file only a tool reads
@@ -64,7 +64,7 @@ unless the maintainer explicitly authorizes its amendment. See
    and `vendor/README.md`'s index in the same change
    (vendor-and-third-party-code rule 11). A new first-level `vendor/`
    directory carries its license text under `LICENSES/` and a `NOTICE.md`;
-   `src/source-hygiene.test.ts` enforces that shape, and counts a vendored
+   `src/source-hygiene.repo.test.ts` enforces that shape, and counts a vendored
    binary as excluded from the text scan only where a `SHA256SUMS.txt` pins
    its digest (vendor-and-third-party-code rules 2, 3, 7).
 

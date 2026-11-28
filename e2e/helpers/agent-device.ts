@@ -23,6 +23,8 @@ export interface AgentDeviceResult {
 
 export interface AgentDeviceRunOptions {
   readonly timeout?: number;
+  // why: agent-device flags appended after the command's args, for a limit only a flag raises (--timeout).
+  readonly flags?: readonly string[];
 }
 
 export interface Agent {
@@ -46,7 +48,11 @@ const made: MadeAgent[] = [];
 
 function agentDeviceEntry(): string {
   const entry = process.env.SIMLOCK_E2E_AGENT_DEVICE;
-  if (entry === undefined || entry === "") throw new Error("SIMLOCK_E2E_AGENT_DEVICE is not set");
+  if (entry === undefined || entry === "") {
+    throw new Error(
+      "SIMLOCK_E2E_AGENT_DEVICE is not set: run the test through scripts/slow-e2e.sh, which installs agent-device and sets it",
+    );
+  }
   return entry;
 }
 
@@ -145,6 +151,8 @@ export async function makeAgent(
     AGENT_DEVICE_STATE_DIR: home,
     AGENT_DEVICE_DAEMON_AUTH_TOKEN: token.secret,
     AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1",
+    // why: the pinned agent-device refuses a leased remote connection without a named session (REMOTE_SESSION_REQUIRED).
+    AGENT_DEVICE_SESSION: name,
     ...(options.direct ? { AGENT_DEVICE_DAEMON_BASE_URL: proxyUrl(env) } : {}),
   };
   const background = new Set<CliBackgroundHandle>();
@@ -154,7 +162,7 @@ export async function makeAgent(
     token: token.secret,
     tokenId: token.id,
     async run(args, options = {}) {
-      const result = await cli(["--json", ...args], childEnv, {
+      const result = await cli(["--json", ...args, ...(options.flags ?? [])], childEnv, {
         entry,
         timeout: options.timeout ?? 60_000,
       });
@@ -194,17 +202,24 @@ export interface LeaseClient {
 }
 
 // why: agent-device's CLI has no flag that sends `retainOnClose`; its client library does, and a runner such as budgie allocates that way, so a test that proves a runner's flow loads the same library from the pinned install.
-export async function leaseClient(env: SharedTestEnv, secret: string): Promise<LeaseClient> {
+export async function loadAgentDeviceClient(): Promise<
+  (config: Record<string, unknown>) => unknown
+> {
   const entry = realpathSync(agentDeviceEntry());
   const library = (await import(
     pathToFileURL(join(dirname(entry), "..", "dist", "src", "index.js")).href
-  )) as {
-    createAgentDeviceClient(config: Record<string, unknown>): { leases: LeaseClient };
-  };
-  return library.createAgentDeviceClient({
-    daemonAuthToken: secret,
-    daemonBaseUrl: proxyUrl(env),
-  }).leases;
+  )) as { createAgentDeviceClient: (config: Record<string, unknown>) => unknown };
+  return library.createAgentDeviceClient;
+}
+
+export async function leaseClient(env: SharedTestEnv, secret: string): Promise<LeaseClient> {
+  const createClient = await loadAgentDeviceClient();
+  return (
+    createClient({
+      daemonAuthToken: secret,
+      daemonBaseUrl: proxyUrl(env),
+    }) as { leases: LeaseClient }
+  ).leases;
 }
 
 const PROFILE_TOKEN_LABEL = "agent-device on this Mac";
@@ -242,10 +257,14 @@ export async function makeProfileAgent(env: SharedTestEnv, name: string): Promis
     token: secret,
     tokenId,
     async run(args, options = {}) {
-      const result = await cli(["--json", ...args, "--session", name], childEnv, {
-        entry,
-        timeout: options.timeout ?? 60_000,
-      });
+      const result = await cli(
+        ["--json", ...args, ...(options.flags ?? []), "--session", name],
+        childEnv,
+        {
+          entry,
+          timeout: options.timeout ?? 60_000,
+        },
+      );
       return parseResult(result.code, result.stdout, result.stderr);
     },
     start(args) {

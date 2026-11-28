@@ -41,6 +41,7 @@ import {
   succeeds,
   waitForFree,
   warmUp,
+  withinBudget,
   type Agent,
   type AgentDeviceResult,
   type RequestRow,
@@ -432,9 +433,10 @@ function defineSuite(target: Target): void {
       const result = await running.waitForExit(60_000);
       const exitedAt = Date.now();
       expect(result.code).toBe(0);
-      expect(releaseAt, "the wait ended before release --all was called").toBeLessThan(
-        exitedAt - 2_000,
-      );
+      expect(
+        exitedAt - releaseAt,
+        "the wait ended before release --all was called",
+      ).toBeGreaterThan(2_000);
       expect(exitedAt - startedAt).toBeGreaterThanOrEqual(20_000);
 
       await waitFor(
@@ -487,11 +489,13 @@ function defineSuite(target: Target): void {
   );
 
   leasingCase(
-    "when the agent-device daemon is killed, a new one with a new pid runs; the agent's next command fails with lease ended by simlock, and its simlock lease is released",
+    "when the agent-device daemon is killed, a new one with a new pid runs; the agent opens the installed Appduct fixture app again and takes a snapshot, and its simlock lease stays, on the same device",
     { timeout: 900_000 },
     async () => {
       const a = await agent("a");
       ok(await open(a));
+      ok(await a.run(["install", "Appduct", target.app]));
+      const [lease] = await listLeases(env);
       const old = await readPidRecord(env);
       process.kill(old.pid, "SIGKILL");
       await waitFor(
@@ -503,23 +507,22 @@ function defineSuite(target: Target): void {
       );
       await awaitAgentDevice();
 
-      const next = await a.run(["snapshot"]);
-      expect(next.code).not.toBe(0);
-      expect(failureText(next)).toContain("lease ended by simlock");
-      await waitFor(async () => (await listLeases(env)).length === 0, {
-        timeout: 60_000,
-        interval: 500,
-        label: "a's simlock lease released",
-      });
+      ok(await a.run(["open", target.bundleId]));
+      ok(await a.run(["snapshot"], FIRST_SNAPSHOT));
+      const leases = await listLeases(env);
+      expect(leases).toHaveLength(1);
+      expect(leases[0]?.id).toBe(lease?.id);
+      expect(leases[0]?.deviceId).toBe(lease?.deviceId);
     },
   );
 
   leasingCase(
-    "after the simlock daemon is killed and started again, the old agent-device daemon's pid is gone within 60 s; the agent's next command fails with lease ended by simlock, and its old simlock lease is released",
+    "after the simlock daemon is killed and started again, the old agent-device daemon's pid is gone within 60 s; the agent opens the installed Appduct fixture app again and takes a snapshot, and its simlock lease stays, on the same device",
     { timeout: 900_000 },
     async () => {
       const a = await agent("a");
       ok(await open(a));
+      ok(await a.run(["install", "Appduct", target.app]));
       const [lease] = await listLeases(env);
       const old = await readPidRecord(env);
       onTestFinished(() => killIfStillAgentDevice(old));
@@ -533,14 +536,12 @@ function defineSuite(target: Target): void {
         interval: 500,
         label: "the old agent-device daemon is gone",
       });
-      const next = await a.run(["snapshot"]);
-      expect(next.code).not.toBe(0);
-      expect(failureText(next)).toContain("lease ended by simlock");
-      await waitFor(async () => !(await listLeases(env)).some((row) => row.id === lease?.id), {
-        timeout: 60_000,
-        interval: 500,
-        label: "the old lease released",
-      });
+      ok(await a.run(["open", target.bundleId]));
+      ok(await a.run(["snapshot"], FIRST_SNAPSHOT));
+      const leases = await listLeases(env);
+      expect(leases).toHaveLength(1);
+      expect(leases[0]?.id).toBe(lease?.id);
+      expect(leases[0]?.deviceId).toBe(lease?.deviceId);
     },
   );
 
@@ -571,7 +572,11 @@ function defineSuite(target: Target): void {
             },
             { timeout: 60_000, interval: 1_000, label: "lease.expired for a's lease" },
           );
-          expect((expired as RecordedEvent).timestamp - lastCommandAt).toBeLessThanOrEqual(25_000);
+          withinBudget(
+            "lease.expired after the agent's last command",
+            (expired as RecordedEvent).timestamp - lastCommandAt,
+            25_000,
+          );
 
           ok(await open(b));
           expect(await listLeases(env)).toHaveLength(1);
@@ -612,8 +617,10 @@ function defineSuite(target: Target): void {
               )
               .map((event) => event.timestamp),
           );
-          expect((expired as RecordedEvent).timestamp).toBeLessThanOrEqual(
-            Math.max(lastRenewal + 20_000, answeredAt) + 5_000,
+          withinBudget(
+            "lease.expired after 20 s without a renewal, or after the answer",
+            (expired as RecordedEvent).timestamp - Math.max(lastRenewal + 20_000, answeredAt),
+            5_000,
           );
         },
       );
@@ -621,7 +628,7 @@ function defineSuite(target: Target): void {
   );
 
   leasingCase(
-    "with capabilities.agent-device.command pointing at an agent-device that reports 0.9.2, the daemon starts and grants a plain simlock lease --detach; an agent's open fails with agent-device is not available on this simlock: found 0.9.2, need 0.21.28 or later; simlock doctor reports module-unavailable with found 0.9.2, need 0.21.28 or later",
+    "with capabilities.agent-device.command pointing at an agent-device that reports 0.9.2, the daemon starts and grants a plain simlock lease --detach; an agent's open fails with agent-device is not available on this simlock: found 0.9.2, need 0.21.40 or later; simlock doctor reports module-unavailable with found 0.9.2, need 0.21.40 or later",
     { timeout: 900_000 },
     async () => {
       const root = await mkdtemp(join(tmpdir(), "simlock-ad-old-"));
@@ -633,7 +640,7 @@ function defineSuite(target: Target): void {
       await writeFile(join(root, "dist/src/daemon.js"), "");
       await writeFile(entry, '#!/usr/bin/env node\nconsole.log("0.9.2");\n');
       await chmod(entry, 0o755);
-      const message = "found 0.9.2, need 0.21.28 or later";
+      const message = "found 0.9.2, need 0.21.40 or later";
 
       await env.withConfig({ capabilities: { "agent-device": { command: entry } } }, async () => {
         const a = await agent("a");

@@ -62,6 +62,7 @@ import {
   defaultWorkerLockPath,
   NodeWorkerLock,
   type WorkerLockHandle,
+  NodeProcessTable,
 } from "../ports/index.js";
 import { createLeaseInputs } from "./lease-inputs.js";
 import { createModuleHost, type OptionalModuleDefinition } from "../modules/index.js";
@@ -76,12 +77,8 @@ import { GatewayUplink } from "./gateway-uplink.js";
 import type { RelayTargets, TwoWayRelayTargets } from "./relay.js";
 import { discoverDrivers } from "./driver-discovery.js";
 import { driversWithDefaults } from "../driver-registry/index.js";
-import {
-  updateOptionsFor,
-  errorMessage,
-  startHistory,
-  stopForRefusedHistory,
-} from "./composition-support.js";
+import { updateOptionsFor, startHistory, stopForRefusedHistory } from "./composition-support.js";
+import { errorMessage } from "../shared/index.js";
 
 export interface WorkerOptions {
   readonly defaultRequesterId?: string;
@@ -127,6 +124,7 @@ export interface SharedParts {
   readonly upgradeRouter: (options: {
     readonly clock: Clock;
     readonly leaseSocket: ReturnType<typeof createHttpApp>["leaseSocket"];
+    readonly session: ReturnType<typeof createHttpApp>["session"];
   }) => { readonly attach: (server: Server) => void };
   readonly uplinkConnector: () => UplinkConnector;
   readonly version: string;
@@ -211,6 +209,9 @@ export async function composeWorker(
           acceptAndroidLicenses: config.downloads.acceptAndroidLicenses,
           clock,
           database: state.database,
+          ...(config.android.defaultImageTag === undefined
+            ? {}
+            : { androidDefaultImageTag: config.android.defaultImageTag }),
           driversConfig: config.drivers,
           eventBus,
           filesystem,
@@ -221,6 +222,7 @@ export async function composeWorker(
           logger,
           processRunner,
           processSupervisor,
+          processTable: new NodeProcessTable({ platform: process.platform, processRunner }),
           simlockHome: dataDirectory,
           iosConfig: driverConfig(config, iosDriverConfig),
           slimByDefault: deviceModeWiring(config).slimByDefault,
@@ -284,7 +286,9 @@ export async function composeWorker(
     decisions,
     drivers,
     driverRejections: rejections,
+    diskPath: dataDirectory,
     eventBus,
+    filesystem,
     logger,
     modelPreferences,
     optionalModules: () => moduleHost.findings(),
@@ -370,7 +374,9 @@ export async function composeWorker(
     components,
     config,
     core,
+    defaultImageTags: deviceModeWiring(config).defaultImageTags,
     defaultModes: deviceModeWiring(config).defaultModes,
+    servedModes: deviceModeWiring(config).servedModes,
     describeFailure: describeLeaseRequestFailure,
     eventBus,
     idGenerator,
@@ -425,7 +431,7 @@ export async function composeWorker(
   // could return having stopped nothing (because `stopHttpGateway` isn't assigned yet, the
   // gateway still being mid-`start()`), and `#stop()` would go on to settle and dispose while
   // the gateway finishes binding and starts accepting requests against a daemon already being
-  // torn down -- see `server.ts`'s `stopAuxiliary` doc: it must be shut off before lease/queue
+  // torn down -- see `server-options.ts`'s `stopAuxiliary` doc: it must be shut off before lease/queue
   // teardown begins. When HTTP is disabled there is nothing to wait for, so this resolves
   // immediately.
   let resolveGatewayStarted: (() => void) | undefined;
@@ -499,9 +505,19 @@ export async function composeWorker(
   };
   const daemon = new DaemonServer({
     // why: Closes the warm pool the moment a stop is asked for, ahead of every await in the stop.
-    beginStop: () => core.closeWarmPool(),
+    beginStop: () => {
+      core.closeWarmPool();
+      core.seedSettler.beginStop();
+    },
     // why: the source's name is the config key's; the core names no module, so the composition supplies it.
-    capabilitySources: [...moduleHost.capabilitySources],
+    capabilitySources: [
+      ...moduleHost.capabilitySources,
+      // why: a tag is the operator's word, so nothing reads its state: it is always available (ADR 0091 §2).
+      ...config.tags.map((name) => ({
+        name,
+        read: () => Promise.resolve({ state: "available" }),
+      })),
+    ],
     capacity: core.capacityReader,
     warmPool: core.warmPoolReader,
     catalog: core.catalog,
@@ -569,6 +585,10 @@ export async function composeWorker(
     registry,
     warmKinds: core.warmKinds,
     baselines: core.baselines,
+    seeds: {
+      resolveSeedSpec: (request) => leasing.resolveSeedSpec(request),
+      settler: core.seedSettler,
+    },
     stalls: { claims: core.claimReader, drivers },
     resolveRole: { resolve: (hello) => auth.resolveHelloRole(hello) },
     adminSecret: auth.adminSecret,
@@ -606,6 +626,8 @@ export async function composeWorker(
       // why: Before the drivers: a running install is ended through its signal while its driver
       // can still stop the installer process.
       await components.close();
+      // why: a running settle boots a device through the driver, so it ends first, as a running install does.
+      await core.seedSettler.stop();
       // why: a lease request still booting a device would otherwise fail against a disposed driver and leave its adb server and device behind (#1200).
       await leasing.settleAcquisitions();
       await moduleHost.beforeDriversDispose();
@@ -690,6 +712,7 @@ export async function composeWorker(
     const dispatch: HttpDispatch = (operation, input, session) =>
       daemon.dispatch(operation, input, session);
     const app = createHttpApp({
+      acceptSession: (connection, session) => daemon.acceptSession(connection, session),
       clock,
       dispatch,
       eventBus,
@@ -704,10 +727,15 @@ export async function composeWorker(
       auth,
     });
     const gateway = new HttpGateway(app, {
+      clock,
       host: config.http.host,
       logger: httpLogger,
       onServerCreated: (server) =>
-        upgradeRouter({ clock, leaseSocket: (request) => app.leaseSocket(request) }).attach(server),
+        upgradeRouter({
+          clock,
+          leaseSocket: (request) => app.leaseSocket(request),
+          session: (request) => app.session(request),
+        }).attach(server),
       port: config.http.port,
     });
     await gateway.start();
@@ -760,12 +788,19 @@ export async function composeWorker(
   return daemon;
 }
 
-export function deviceModeWiring(config: Pick<Config, "ios">): {
+export function deviceModeWiring(config: Pick<Config, "android" | "ios">): {
+  readonly defaultImageTags: Readonly<Partial<Record<"android", string>>>;
   readonly defaultModes: Readonly<Partial<Record<"ios" | "android", DeviceMode>>>;
+  readonly servedModes: Readonly<Partial<Record<"ios", readonly DeviceMode[]>>>;
   readonly slimByDefault: boolean;
 } {
   return {
+    defaultImageTags:
+      config.android.defaultImageTag === undefined
+        ? {}
+        : { android: config.android.defaultImageTag },
     defaultModes: { ios: config.ios.defaultMode },
+    servedModes: { ios: config.ios.modes },
     slimByDefault: config.ios.defaultMode === "slim",
   };
 }

@@ -9,11 +9,13 @@ import {
   open,
   readdir,
   readFile,
+  readlink,
   realpath,
   rename,
   rm,
   stat,
   statfs,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -36,6 +38,8 @@ export interface WriteFileAtomicOptions {
    * which would leave a window where the file exists world-readable. Omitted keeps Node's
    * default (governed by the process umask), unchanged from before this option existed. */
   readonly mode?: number;
+  /** why: Task Scheduler refuses a task file that is not UTF-16. Omitted writes UTF-8. */
+  readonly encoding?: "utf8" | "utf16le";
 }
 
 /** why: Same shape as {@link WriteFileAtomicOptions}: `writeFileExclusive` publishes through a
@@ -81,6 +85,16 @@ export interface Filesystem {
   readFileFrom(path: string, offset: number): Promise<string>;
   writeFileAtomic(path: string, contents: string, options?: WriteFileAtomicOptions): Promise<void>;
   /**
+   * why: replaces a file's contents in the same file (same identity), then sets its mode, so an
+   * existing 0644 file ends at `mode`. `writeFileAtomic` renames over the path, which Windows
+   * refuses with `EPERM` while another process holds the file open (#1662).
+   */
+  writeFileInPlace(
+    path: string,
+    contents: string,
+    options: { readonly mode: number },
+  ): Promise<void>;
+  /**
    * why: Writes a file only when nothing is there, failing `EEXIST` otherwise. The kernel
    * decides who wins, which is the only way two processes racing to write one file both
    * end up agreeing about what it says. The file appears with its full contents, never
@@ -121,6 +135,12 @@ export interface Filesystem {
   diskFree(path: string): Promise<number>;
   diskSpace(path: string): Promise<{ readonly freeBytes: number; readonly totalBytes: number }>;
   directorySize(path: string): Promise<number>;
+  /** why: what a symbolic link points at, without following it. */
+  readlink(path: string): Promise<string>;
+  /** why: the link at `path` points at `target` from one step to the next, with no moment when it is missing. */
+  replaceSymlink(path: string, target: string): Promise<void>;
+  /** why: `bytes` written into an existing file at `offset`, with no truncation, keeping its mode and modification time. */
+  writeAt(path: string, offset: number, bytes: Uint8Array): Promise<void>;
 }
 
 // why: only the directories that are absent get the mode, so one that is already there keeps its own.
@@ -264,7 +284,7 @@ export class NodeFilesystem implements Filesystem {
 
     try {
       await writeFile(temporaryPath, contents, {
-        encoding: "utf8",
+        encoding: options?.encoding ?? "utf8",
         flag: "wx",
         ...(options?.mode === undefined ? {} : { mode: options.mode }),
       });
@@ -273,6 +293,15 @@ export class NodeFilesystem implements Filesystem {
       await rm(temporaryPath, { force: true });
       throw error;
     }
+  }
+
+  async writeFileInPlace(
+    path: string,
+    contents: string,
+    options: { readonly mode: number },
+  ): Promise<void> {
+    await writeFile(path, contents, { encoding: "utf8", mode: options.mode });
+    await chmod(path, options.mode);
   }
 
   async writeFileExclusive(
@@ -324,7 +353,8 @@ export class NodeFilesystem implements Filesystem {
   }
 
   async rm(path: string): Promise<void> {
-    await rm(path, { force: true, recursive: true });
+    // why: on Windows a killed emulator's qemu child holds its disk files for about a second after the kill, and `rm` fails with EBUSY until it exits (#1765).
+    await rm(path, { force: true, maxRetries: 10, recursive: true, retryDelay: 100 });
   }
 
   async stat(path: string): Promise<FileStat> {
@@ -406,6 +436,32 @@ export class NodeFilesystem implements Filesystem {
     }
   }
 
+  async readlink(path: string): Promise<string> {
+    return readlink(path);
+  }
+
+  async replaceSymlink(path: string, target: string): Promise<void> {
+    const staged = `${path}.simlock-swap-${String(process.pid)}`;
+    await symlink(target, staged);
+    try {
+      await rename(staged, path);
+    } catch (error: unknown) {
+      await rm(staged, { force: true });
+      throw error;
+    }
+  }
+
+  async writeAt(path: string, offset: number, bytes: Uint8Array): Promise<void> {
+    const handle = await open(path, "r+");
+    try {
+      const { atime, mtime } = await handle.stat();
+      await handle.write(bytes, 0, bytes.length, offset);
+      await handle.utimes(atime, mtime);
+    } finally {
+      await handle.close();
+    }
+  }
+
   async directorySize(path: string): Promise<number> {
     let total = 0;
     for (const entry of await readdir(path, { withFileTypes: true })) {
@@ -425,7 +481,7 @@ interface MemoryAttributes {
 }
 
 type MemoryEntryKind =
-  | { readonly kind: "file"; contents: string; bytes?: Uint8Array }
+  | { readonly kind: "file"; contents: string; bytes?: Uint8Array; encoding?: "utf8" | "utf16le" }
   | { readonly kind: "directory" }
   | { readonly kind: "symlink"; readonly target: string };
 
@@ -456,8 +512,14 @@ export class MemoryFilesystem implements Filesystem {
     this.#entries.set("/", this.#newEntry({ kind: "directory" }));
   }
 
+  /** why: lets a test read which encoding `writeFileAtomic` was asked to write. */
+  encodingOf(path: string): "utf8" | "utf16le" {
+    const entry = this.#entryAt(memoryPath(path));
+    return entry.kind === "file" ? (entry.encoding ?? "utf8") : "utf8";
+  }
+
   async readFile(path: string): Promise<string> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     const entry = this.#entryAt(path);
 
     if (entry.kind !== "file") {
@@ -476,7 +538,7 @@ export class MemoryFilesystem implements Filesystem {
     body: ReadableStream<Uint8Array>,
     options: { readonly mode?: number } = {},
   ): Promise<number> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     path = this.#underResolvedParent(path);
     this.#requireDirectory(parentPath(path));
     if (this.#entries.has(path)) throw errnoError("EEXIST", `File already exists: ${path}`);
@@ -496,7 +558,7 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async openFile(path: string): Promise<OpenedFile> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     const entry = this.#entryAt(path);
     if (entry.kind !== "file") throw errnoError("EISDIR", `Is a directory: ${path}`);
     const bytes = fileBytes(entry);
@@ -520,8 +582,8 @@ export class MemoryFilesystem implements Filesystem {
     to: string,
     _options: { readonly timeoutMs: number },
   ): Promise<void> {
-    this.#failIfDefined(from);
-    this.#failIfDefined(to);
+    from = this.#failIfDefined(from);
+    to = this.#failIfDefined(to);
     this.#rawEntryAt(from);
     if (this.#entries.has(to)) throw errnoError("EEXIST", `File already exists: ${to}`);
     this.#requireDirectory(parentPath(to));
@@ -549,13 +611,37 @@ export class MemoryFilesystem implements Filesystem {
     contents: string,
     options?: WriteFileAtomicOptions,
   ): Promise<void> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     path = this.#underResolvedParent(path);
     this.#requireDirectory(parentPath(path));
+    const encoding = options?.encoding ?? "utf8";
     this.#entries.set(path, {
-      ...this.#newEntry({ kind: "file", contents }),
+      ...this.#newEntry({
+        kind: "file",
+        contents,
+        ...(encoding === "utf8" ? {} : { bytes: Buffer.from(contents, encoding), encoding }),
+      }),
       mode: options?.mode ?? DEFAULT_FILE_MODE,
     });
+  }
+
+  async writeFileInPlace(
+    path: string,
+    contents: string,
+    options: { readonly mode: number },
+  ): Promise<void> {
+    path = this.#failIfDefined(path);
+    path = this.#underResolvedParent(path);
+    const existing = this.#entries.get(path);
+
+    if (existing?.kind === "file") {
+      existing.contents = contents;
+      delete existing.bytes;
+      existing.mode = options.mode & 0o777;
+      return;
+    }
+
+    await this.writeFileAtomic(path, contents, options);
   }
 
   async writeFileExclusive(
@@ -563,7 +649,7 @@ export class MemoryFilesystem implements Filesystem {
     contents: string,
     options?: WriteFileExclusiveOptions,
   ): Promise<void> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     path = this.#underResolvedParent(path);
 
     if (this.#entries.has(path)) {
@@ -578,7 +664,7 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async mkdirp(path: string, options: MkdirpOptions = {}): Promise<void> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     let currentPath = "";
 
     for (const segment of path.split("/")) {
@@ -606,8 +692,8 @@ export class MemoryFilesystem implements Filesystem {
    * is what tells it another process won the race.
    */
   async rename(from: string, to: string): Promise<void> {
-    this.#failIfDefined(from);
-    this.#failIfDefined(to);
+    from = this.#failIfDefined(from);
+    to = this.#failIfDefined(to);
     const moved = this.#rawEntryAt(from);
     const occupant = this.#entries.get(to);
 
@@ -642,7 +728,7 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async rm(path: string): Promise<void> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     const prefix = path.endsWith("/") ? path : `${path}/`;
 
     for (const entryPath of this.#entries.keys()) {
@@ -653,7 +739,7 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async stat(path: string): Promise<FileStat> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     const entry = this.#entryAt(path);
 
     return {
@@ -666,14 +752,14 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async lstat(path: string): Promise<PathDetails> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     const entry = this.#rawEntryAt(path);
 
     return { kind: entry.kind, uid: entry.uid, mode: entry.mode };
   }
 
   async mkdir(path: string, options: { readonly mode?: number } = {}): Promise<void> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     path = this.#underResolvedParent(path);
 
     if (this.#entries.has(path)) {
@@ -687,12 +773,12 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async chmod(path: string, mode: number): Promise<void> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     this.#rawEntryAt(path).mode = mode & 0o777;
   }
 
   async realpath(path: string): Promise<string> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     const resolved = this.#resolveLinks(path, 0);
 
     if (!this.#entries.has(resolved)) {
@@ -703,7 +789,7 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async readdir(path: string): Promise<string[]> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
     this.#requireDirectory(path);
     const prefix = path === "/" ? "/" : `${path}/`;
     const children = new Set<string>();
@@ -730,7 +816,7 @@ export class MemoryFilesystem implements Filesystem {
    * the double pass for correct.
    */
   async exists(path: string): Promise<boolean> {
-    this.#failIfDefined(path);
+    path = this.#failIfDefined(path);
 
     try {
       this.#entryAt(path);
@@ -755,10 +841,10 @@ export class MemoryFilesystem implements Filesystem {
   }
 
   async directorySize(path: string): Promise<number> {
+    path = memoryPath(path);
     let total = 0;
     for (const name of await this.readdir(path)) {
-      const child = joinMemoryPath(path, name);
-      this.#failIfDefined(child);
+      const child = this.#failIfDefined(joinMemoryPath(path, name));
       const entry = this.#rawEntryAt(child);
       if (entry.kind === "directory") total += await this.directorySize(child);
       else if (entry.kind === "file") total += fileBytes(entry).byteLength;
@@ -766,23 +852,54 @@ export class MemoryFilesystem implements Filesystem {
     return total;
   }
 
+  async readlink(path: string): Promise<string> {
+    path = this.#failIfDefined(path);
+    const entry = this.#rawEntryAt(this.#underResolvedParent(path));
+    if (entry.kind !== "symlink") throw errnoError("EINVAL", `Not a symbolic link: ${path}`);
+    return entry.target;
+  }
+
+  async replaceSymlink(path: string, given: string): Promise<void> {
+    path = this.#failIfDefined(path);
+    const target = memoryPath(given);
+    const at = this.#underResolvedParent(path);
+    const entry = this.#rawEntryAt(at);
+    if (entry.kind !== "symlink") throw errnoError("EINVAL", `Not a symbolic link: ${path}`);
+    this.#entries.set(at, { ...this.#newEntry({ kind: "symlink", target }), uid: entry.uid });
+  }
+
+  async writeAt(path: string, offset: number, bytes: Uint8Array): Promise<void> {
+    path = this.#failIfDefined(path);
+    const entry = this.#entryAt(path);
+    if (entry.kind !== "file") throw errnoError("EISDIR", `Is a directory: ${path}`);
+    const old = fileBytes(entry);
+    const next = new Uint8Array(Math.max(old.byteLength, offset + bytes.byteLength));
+    next.set(old);
+    next.set(bytes, offset);
+    entry.bytes = next;
+    entry.contents = Buffer.from(next).toString("utf8");
+  }
+
   /**
    * why: Test-only: makes every operation on `path` fail with `code`, which is the only way to
    * reach the branches that turn an unexpected filesystem failure into a typed rejection.
    */
   defineFailure(path: string, code: string): void {
-    this.#failures.set(path, code);
+    this.#failures.set(memoryPath(path), code);
   }
 
   defineSymlink(path: string, target: string): void {
-    this.#entries.set(path, this.#newEntry({ kind: "symlink", target }));
+    this.#entries.set(
+      memoryPath(path),
+      this.#newEntry({ kind: "symlink", target: memoryPath(target) }),
+    );
   }
 
   defineAttributes(
     path: string,
     attributes: { readonly uid?: number; readonly mode?: number; readonly modifiedAtMs?: number },
   ): void {
-    const entry = this.#rawEntryAt(path);
+    const entry = this.#rawEntryAt(memoryPath(path));
 
     if (attributes.uid !== undefined) {
       entry.uid = attributes.uid;
@@ -797,11 +914,14 @@ export class MemoryFilesystem implements Filesystem {
     }
   }
 
-  #failIfDefined(path: string): void {
+  /** why: every method that takes a path and can fail enters here, so the one place that fails an injected path is also the one that reads a path in either style. */
+  #failIfDefined(given: string): string {
+    const path = memoryPath(given);
     const code = this.#failures.get(path);
     if (code !== undefined) {
-      throw errnoError(code, `Injected ${code} failure: ${path}`);
+      throw errnoError(code, `Injected ${code} failure: ${given}`);
     }
+    return path;
   }
 
   #newEntry(kind: MemoryEntryKind): MemoryEntry {
@@ -875,6 +995,15 @@ export class MemoryFilesystem implements Filesystem {
 
 function fileBytes(entry: { readonly contents: string; readonly bytes?: Uint8Array }): Uint8Array {
   return entry.bytes ?? Buffer.from(entry.contents, "utf8");
+}
+
+/**
+ * why: the fake reads `D:\a\b`, `\a\b` and `/a/b` as one entry, so a test written for the host's
+ * path style passes on every host; production code keeps `node:path`.
+ */
+function memoryPath(path: string): string {
+  const absolute = path.replace(/^[A-Za-z]:(?=[\\/]|$)/, "");
+  return /^[\\/]/.test(absolute) ? absolute.replaceAll("\\", "/") : path;
 }
 
 function joinMemoryPath(parent: string, child: string): string {

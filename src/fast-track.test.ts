@@ -1,10 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
+
+import { fakeCommandEnv, writeFakeCommand } from "./test-support/fake-command.js";
 
 const SCRIPT = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -94,11 +96,10 @@ function fastTrack(world: World, ...args: string[]) {
     ...world,
   };
   writeFileSync(join(dir, "world.json"), JSON.stringify(filled));
-  writeFileSync(join(dir, "gh"), FAKE_GH);
-  chmodSync(join(dir, "gh"), 0o755);
+  writeFakeCommand(dir, "gh", FAKE_GH);
   const result = spawnSync(process.execPath, [SCRIPT, "5", ...args], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, FAKE_GH_DIR: dir, GH_REPO: "o/r" },
+    env: { ...process.env, ...fakeCommandEnv(dir), FAKE_GH_DIR: dir, GH_REPO: "o/r" },
   });
   const calls = existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8") : "";
   return { status: result.status, out: result.stdout + result.stderr, calls };
@@ -112,6 +113,15 @@ describe("fast-track.mjs entry check", { timeout: 30_000 }, () => {
 
     expect(result).toMatchObject({ status: 0, out: "fast-track: #5 is bug:ready\n" });
     expect(result.calls).toBe("POST labels[]=bug:ready labels[]=fast-track\nDELETE \n");
+  });
+
+  it("with --dry-run prints the decision and changes no label", () => {
+    const pass = fastTrack({}, "--dry-run");
+    const hold = fastTrack({ comments: [report({ "One fix": "no — two ways" })] }, "--dry-run");
+
+    expect(pass).toEqual({ status: 0, out: "fast-track: #5 would be bug:ready\n", calls: "" });
+    expect(hold).toMatchObject({ status: 1, calls: "" });
+    expect(hold.out).toContain("fast-track: #5 held: One fix: no — two ways");
   });
 
   it("reads the newest report, and passes a person's comments before it and an agent's after it", () => {
@@ -207,6 +217,11 @@ describe("fast-track.mjs exit check", { timeout: 30_000 }, () => {
     ],
     ["that touches the CLI tree", { files: ["src/cli/tree.ts"] }, "a surface file"],
     ["that touches an HTTP source file", { files: ["src/http/app.ts"] }, "a surface file"],
+    [
+      "that touches the e2e provider entry",
+      { files: ["packages/e2e/src/index.ts"] },
+      "a surface file",
+    ],
     ["that bumps the protocol", { files: ["src/contract/protocol.ts"] }, "the protocol version"],
     ["that changes an ADR", { files: ["docs/internal/adr/0005-x.md"] }, "an ADR"],
     [

@@ -1,4 +1,4 @@
-// why: ADR 0076: the iOS driver serves two simulator families, and a family is read in one place each:
+// why: ADR 0097: the iOS driver serves two simulator families, and a family is read in one place each:
 // a model's from its name, a runtime's from its platform, a component's from its prefix.
 export type RuntimeFamily = "iOS" | "tvOS";
 

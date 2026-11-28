@@ -17,6 +17,9 @@ if (rest.includes("simlock@noisy")) {
 process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), script: process.argv[1], cwd: process.cwd() }) + "\\n");
 `;
 
+// why: Windows runs a program only by a name that ends in `.exe`.
+const NODE = process.platform === "win32" ? "node.exe" : "node";
+
 const trees: string[] = [];
 
 afterEach(async () => {
@@ -32,7 +35,7 @@ async function stubNpm(
   await mkdir(dataDirectory);
   await mkdir(join(tree, "bin"));
   await mkdir(join(tree, "lib"));
-  await symlink(process.execPath, join(tree, "bin", "node"));
+  await symlink(process.execPath, join(tree, "bin", NODE));
   const script = join(tree, "lib", "npm-cli.js");
   await writeFile(script, STUB_NPM);
   await chmod(script, 0o755);
@@ -41,7 +44,42 @@ async function stubNpm(
     runner,
     filesystem: new NodeFilesystem(),
     dataDirectory,
-    execPath: join(tree, "bin", "node"),
+    execPath: join(tree, "bin", NODE),
+  });
+  return { npm, dataDirectory, script };
+}
+
+// why: #1664: the official Windows installer puts node.exe, a POSIX shell wrapper named `npm` and
+// `node_modules/npm/bin/npm-cli.js` side by side, with no symlink (Node 22.23.5, Windows 11). The
+// wrapper's first lines are copied from that install; node reads them as JavaScript and fails.
+const WINDOWS_NPM_WRAPPER = `#!/usr/bin/env bash
+
+# This is used by the Node.js installer, which expects the cygwin/mingw
+# shell script to already be present in the npm dependency folder.
+
+(set -o igncr) 2>/dev/null && set -o igncr; # cygwin encoding fix
+`;
+
+async function windowsLayoutNpm(): Promise<{
+  npm: NodeNpmCli;
+  dataDirectory: string;
+  script: string;
+}> {
+  const tree = await realpath(await mkdtemp(join(tmpdir(), "simlock-npm-")));
+  trees.push(tree);
+  const dataDirectory = join(tree, "data");
+  await mkdir(dataDirectory);
+  const nodejs = join(tree, "nodejs");
+  await mkdir(join(nodejs, "node_modules", "npm", "bin"), { recursive: true });
+  await symlink(process.execPath, join(nodejs, NODE));
+  await writeFile(join(nodejs, "npm"), WINDOWS_NPM_WRAPPER);
+  const script = join(nodejs, "node_modules", "npm", "bin", "npm-cli.js");
+  await writeFile(script, STUB_NPM);
+  const npm = new NodeNpmCli({
+    runner: new NodeProcessRunner(),
+    filesystem: new NodeFilesystem(),
+    dataDirectory,
+    execPath: join(nodejs, NODE),
   });
   return { npm, dataDirectory, script };
 }
@@ -63,6 +101,24 @@ describe("NodeNpmCli", () => {
     }
   });
 
+  it("runs npm-cli.js from node_modules beside Node when npm there is the installer's shell wrapper", async () => {
+    const { npm, dataDirectory, script } = await windowsLayoutNpm();
+
+    const outcomes = [
+      await npm.view("simlock@0.4.0"),
+      await npm.install("simlock@0.4.0"),
+      await npm.globalRoot(),
+    ];
+
+    expect(outcomes).toEqual(
+      [
+        ["view", "simlock@0.4.0", "version"],
+        ["i", "-g", "simlock@0.4.0"],
+        ["root", "-g"],
+      ].map((argv) => ({ ok: true, output: JSON.stringify({ argv, script, cwd: dataDirectory }) })),
+    );
+  });
+
   it("keeps the last 2000 characters of npm's stderr when it fails", async () => {
     const { npm } = await stubNpm();
 
@@ -79,7 +135,7 @@ describe("NodeNpmCli", () => {
         ["i", "-g", "simlock@0.4.0"],
         ["root", "-g"],
       ].map((args) => ({
-        match: { command: /node$/, args: [/npm-cli\.js$/, ...args] },
+        match: { command: /node(\.exe)?$/, args: [/npm-cli\.js$/, ...args] },
         result: hung,
       })),
     );

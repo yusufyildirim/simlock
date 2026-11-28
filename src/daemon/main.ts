@@ -48,6 +48,8 @@ import {
   type IpcListenerFactory,
   type Logger,
   NodeFilesystem,
+  PowerShellDirectoryAccessReader,
+  type DirectoryAccessReader,
   filterSqliteExperimentalWarning,
   NodeSqliteOpener,
   NodeHostInfo,
@@ -118,12 +120,8 @@ import {
   serviceCheckFor,
   type ServiceCheckHost,
 } from "./entry-support.js";
-import {
-  updateOptionsFor,
-  errorMessage,
-  startHistory,
-  stopForRefusedHistory,
-} from "./composition-support.js";
+import { updateOptionsFor, startHistory, stopForRefusedHistory } from "./composition-support.js";
+import { errorMessage } from "../shared/index.js";
 
 export interface StartDaemonOptions extends WorkerOptions {
   readonly clock?: Clock;
@@ -142,6 +140,7 @@ export interface StartDaemonOptions extends WorkerOptions {
   readonly optionalModules?: readonly OptionalModuleDefinition<unknown>[];
   readonly role?: DaemonMode;
   readonly filesystem?: Filesystem;
+  readonly directoryAccess?: DirectoryAccessReader;
   readonly hostInfo?: HostInfo;
   readonly idGenerator?: IdGenerator;
   readonly ipc?: IpcConnector & IpcListenerFactory;
@@ -229,7 +228,11 @@ async function composeDaemon(
   const tcpProbe = options.tcpProbe ?? new NodeTcpProbe();
   const configPath = options.configPath ?? join(dataDirectory, "config.json");
   const socketPath = options.socketPath ?? resolveDaemonSocketPath(dataDirectory);
-  const dataDirectoryWarning = await prepareDataDirectory(filesystem, dataDirectory);
+  const dataDirectoryWarning = await prepareDataDirectory(filesystem, dataDirectory, {
+    platform: process.platform,
+    directoryAccess:
+      options.directoryAccess ?? new PowerShellDirectoryAccessReader(baseProcessRunner),
+  });
   const configWarnings: string[] = [];
   const moduleDefinitions = options.optionalModules ?? optionalModules;
   const { config, defaulted } = await loadConfigWithDefaults({
@@ -241,6 +244,7 @@ async function composeDaemon(
       ...(enabledByDefault === undefined ? {} : { enabledByDefault }),
     })),
     driverSections: driverConfigEntries,
+    hostPlatform: process.platform,
     ...(options.configOverrides === undefined ? {} : { overrides: options.configOverrides }),
     role,
     systemStats,
@@ -555,6 +559,7 @@ async function startGatewayDaemon(options: GatewayDaemonOptions): Promise<Daemon
     clock,
     errorCode: classifyError,
     closeUplinksForToken: (tokenId) => gatewayService.closeLinksForToken(tokenId),
+    closeSessionsForToken: (tokenId) => daemon.closeSessionsForToken(tokenId),
     config,
     coordinator: fleetCoordinator,
     directory: gatewayService,
@@ -593,7 +598,11 @@ async function startGatewayDaemon(options: GatewayDaemonOptions): Promise<Daemon
       logger: logger.child("connection-host"),
     }),
     leaseSnapshot: () =>
-      leaseIndex.all().map((entry) => ({ id: entry.gatewayLeaseId, ownerId: entry.ownerId })),
+      leaseIndex.all().map((entry) => ({
+        id: entry.gatewayLeaseId,
+        ownerId: entry.ownerId,
+        ...(entry.runId === undefined ? {} : { runId: entry.runId }),
+      })),
     logger: logger.child("server"),
     ownerRoutedFacts: gatewayOwnerRoutedFacts,
     resolveRole: { resolve: (hello) => auth.resolveHelloRole(hello) },
@@ -651,6 +660,7 @@ async function startGatewayDaemon(options: GatewayDaemonOptions): Promise<Daemon
     const dispatch: HttpDispatch = (operation, input, session) =>
       daemon.dispatch(operation, input, session);
     const app = createHttpApp({
+      acceptSession: (connection, session) => daemon.acceptSession(connection, session),
       clock,
       dispatch,
       eventBus,
@@ -674,6 +684,7 @@ async function startGatewayDaemon(options: GatewayDaemonOptions): Promise<Daemon
       auth,
     });
     const gateway = new HttpGateway(app, {
+      clock,
       host: config.http.host,
       logger: httpLogger,
       // why: ADR 0005 §4: the uplink upgrades on this same listener, so the fleet has one inbound
@@ -682,6 +693,7 @@ async function startGatewayDaemon(options: GatewayDaemonOptions): Promise<Daemon
         createUpgradeRouter({
           clock,
           leaseSocket: (request) => app.leaseSocket(request),
+          session: (request) => app.session(request),
           uplinks,
         }).attach(server),
       port: config.http.port,
@@ -754,7 +766,24 @@ function openEventHistory(options: {
     },
     projections: Object.values(HISTORY_PROJECTIONS),
     sqlite: new NodeSqliteOpener(),
+    ...rebuildHold(process.env.SIMLOCK_TEST_HOLD_HISTORY_REBUILD, options.clock),
   });
+}
+
+// why: an e2e test sets this to a path; the history rebuild waits until a file exists there, so the test decides when the race it checks ends.
+function rebuildHold(
+  path: string | undefined,
+  clock: Clock,
+): { beforeRebuild?: (isStopped: () => boolean) => Promise<void> } {
+  if (path === undefined || path === "") return {};
+  const filesystem = new NodeFilesystem();
+  return {
+    beforeRebuild: async (isStopped) => {
+      while (!isStopped() && !(await filesystem.exists(path))) {
+        await new Promise<void>((next) => clock.setTimer(50, next));
+      }
+    },
+  };
 }
 
 export function eventBusLogger(logger: Logger): EventBusLogger {
@@ -764,7 +793,7 @@ export function eventBusLogger(logger: Logger): EventBusLogger {
       bus.error(message, {
         event: envelope.event,
         seq: envelope.seq,
-        message: error instanceof Error ? error.message : String(error),
+        message: errorMessage(error),
         stack: error instanceof Error ? error.stack : undefined,
       });
     },
@@ -828,7 +857,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
         if (error instanceof DaemonAlreadyRunningError) {
           logAlreadyRunning(role, error);
         } else {
-          logFatalStart(role, error instanceof Error ? error.message : String(error), {
+          logFatalStart(role, errorMessage(error), {
             stack: error instanceof Error ? error.stack : undefined,
           });
         }
